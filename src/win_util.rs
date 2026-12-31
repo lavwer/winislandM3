@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, MB_ICONINFORMATION, SW_SHOWNORMAL, ULW_ALPHA,
@@ -184,5 +185,13 @@ impl Drop for LayeredSurface {
                 let _ = ReleaseDC(HWND::default(), self.screen_dc);
             }
         }
+    }
+}
+
+/// Asks Windows to trim unused heap pages from the process working set.
+/// Safe to call when collapsed & idle (throttled to <= once every 30s).
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

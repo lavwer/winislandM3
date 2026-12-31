@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_MUTE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
@@ -163,4 +163,9 @@ pub fn detect_now_playing() -> Option<(String, String)> {
         (Some(t), None) if !t.is_empty() => Some((t, "Медиа".to_string())),
         _ => None,
     }
+}
+
+/// System mute toggle fallback via Win32 VK_VOLUME_MUTE key event.
+pub fn toggle_mute_vk() {
+    send_media_vk(VK_VOLUME_MUTE);
 }

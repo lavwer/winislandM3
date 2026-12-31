@@ -3,7 +3,7 @@ use std::f32::consts::PI;
 
 use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::state::{
@@ -20,6 +20,8 @@ pub struct Renderer {
     pixmap: Option<Pixmap>,
     pm_w: u32,
     pm_h: u32,
+    mask: Option<Mask>,
+    mask_key: (i32, i32, i32, i32, i32),
 }
 
 impl Renderer {
@@ -37,23 +39,29 @@ impl Renderer {
 
         let font_reg = reg_paths.iter().find_map(|p| {
             let bytes = std::fs::read(p).ok()?;
-            Font::from_bytes(bytes, FontSettings::default()).ok()
+            let font = Font::from_bytes(bytes.as_slice(), FontSettings::default()).ok();
+            drop(bytes);
+            font
         });
         let font_bold = bold_paths
             .iter()
             .find_map(|p| {
                 let bytes = std::fs::read(p).ok()?;
-                Font::from_bytes(bytes, FontSettings::default()).ok()
+                let font = Font::from_bytes(bytes.as_slice(), FontSettings::default()).ok();
+                drop(bytes);
+                font
             })
             .or_else(|| font_reg.clone());
 
         Self {
             font_reg,
             font_bold,
-            glyph_cache: HashMap::with_capacity(512),
+            glyph_cache: HashMap::with_capacity(256),
             pixmap: None,
             pm_w: 0,
             pm_h: 0,
+            mask: None,
+            mask_key: (-1, -1, -1, -1, -1),
         }
     }
 
@@ -79,7 +87,7 @@ impl Renderer {
         let pal = Palette::from(state.tone, state.dark);
 
         let iw = state.w_spring.value.clamp(120.0, CANVAS_W - 8.0);
-        let ih = state.h_spring.value.clamp(26.0, 224.0);
+        let ih = state.h_spring.value.clamp(26.0, 240.0);
         let ir = state.r_spring.value.min(ih * 0.5).max(10.0);
 
         // Center pill horizontally at the top of the fixed transparent canvas
@@ -117,23 +125,35 @@ impl Renderer {
             pal.bg,
         );
 
-        // Subtle decorative M3 Expressive ornaments inside expanded body
+        // Subtle decorative M3 Expressive ornaments STRICTLY clipped inside the pill via persistent Mask
         if ih > 96.0 {
-            self.draw_bg_decor(&mut pm, ox, oy, iw, ih, s, state.anim_time, &pal);
+            let mx = (ox * s).round();
+            let my = (oy * s).round();
+            let mw = (iw * s).round();
+            let mh = (ih * s).round();
+            let mr = ir * s;
+            let key = (mx as i32, my as i32, mw as i32, mh as i32, mr.round() as i32);
+            let need_realloc = self
+                .mask
+                .as_ref()
+                .map(|m| m.width() != pm.width() || m.height() != pm.height())
+                .unwrap_or(true);
+            if need_realloc {
+                self.mask = Mask::new(pm.width(), pm.height());
+                self.mask_key = (-1, -1, -1, -1, -1);
+            }
+            if let Some(mut mask) = self.mask.take() {
+                if self.mask_key != key {
+                    mask.clear();
+                    if let Some(clip_path) = rounded_rect_path(mx, my, mw, mh, mr) {
+                        mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                    }
+                    self.mask_key = key;
+                }
+                self.draw_bg_decor(&mut pm, ox, oy, iw, ih, s, state.anim_time, &pal, &mask);
+                self.mask = Some(mask);
+            }
         }
-
-        // Crisp hairline border snapped to physical pixels
-        let bw = (1.2 * s).max(1.0);
-        stroke_rounded_rect(
-            &mut pm,
-            (ox * s).round() + bw * 0.5,
-            (oy * s).round() + bw * 0.5,
-            (iw * s).round() - bw,
-            (ih * s).round() - bw,
-            (ir * s - bw * 0.5).max(1.0),
-            bw,
-            pal.bg_border,
-        );
 
         match state.mode {
             IslandMode::Collapsed => {
@@ -155,6 +175,19 @@ impl Renderer {
             }
         }
 
+        // Draw crisp hairline pill border LAST on top of all content/decor
+        let bw = (1.2 * s).max(1.0);
+        stroke_rounded_rect(
+            &mut pm,
+            (ox * s).round() + bw * 0.5,
+            (oy * s).round() + bw * 0.5,
+            (iw * s).round() - bw,
+            (ih * s).round() - bw,
+            (ir * s - bw * 0.5).max(1.0),
+            bw,
+            pal.bg_border,
+        );
+
         self.pixmap = Some(pm);
         self.pixmap.as_ref().map(|p| p.data())
     }
@@ -170,39 +203,46 @@ impl Renderer {
         s: f32,
         t: f32,
         pal: &Palette,
+        mask: &Mask,
     ) {
-        draw_scallop(
+        let subtle = pal.primary_soft.with_alpha(if pal.is_dark { 22 } else { 26 });
+        let spark_col = pal.primary_soft.with_alpha(if pal.is_dark { 34 } else { 42 });
+        draw_scallop_masked(
             pm,
-            (ox + 22.0) * s,
-            (oy + ih - 18.0) * s,
-            19.0 * s,
+            (ox + 28.0) * s,
+            (oy + ih - 32.0) * s,
+            16.0 * s,
             0.16,
             10,
-            t * 0.25,
-            pal.decor,
+            t * 0.22,
+            subtle,
+            mask,
         );
-        draw_rotated_round_square(
+        draw_rotated_round_square_masked(
             pm,
-            (ox + iw - 26.0) * s,
-            (oy + ih - 24.0) * s,
-            13.0 * s,
-            4.0 * s,
-            0.35 + (t * 0.15).sin() * 0.12,
-            pal.decor,
+            (ox + iw - 30.0) * s,
+            (oy + ih - 34.0) * s,
+            11.0 * s,
+            3.5 * s,
+            0.35 + (t * 0.15).sin() * 0.10,
+            subtle,
+            mask,
         );
-        draw_sparkle(
+        draw_sparkle_masked(
             pm,
             (ox + iw - 54.0) * s,
-            (oy + 48.0) * s,
-            5.0 * s,
-            pal.primary_soft.with_alpha(if pal.is_dark { 65 } else { 80 }),
+            (oy + 46.0) * s,
+            4.5 * s,
+            spark_col,
+            mask,
         );
-        draw_sparkle(
+        draw_sparkle_masked(
             pm,
             (ox + 42.0) * s,
-            (oy + 50.0) * s,
-            4.0 * s,
-            pal.primary_soft.with_alpha(if pal.is_dark { 50 } else { 68 }),
+            (oy + 46.0) * s,
+            3.8 * s,
+            spark_col,
+            mask,
         );
     }
 
@@ -253,9 +293,7 @@ impl Renderer {
             (iw - 78.0) * s,
         );
 
-        let right_text = if state.target_fps <= 15 {
-            "15".to_string()
-        } else if state.metrics.has_battery {
+        let right_text = if state.metrics.has_battery {
             format!("{}%", state.metrics.battery_pct)
         } else {
             "60".to_string()
@@ -278,7 +316,7 @@ impl Renderer {
             (cy - 4.8) * s,
             9.2 * s,
             true,
-            if state.target_fps <= 15 { pal.primary } else { pal.primary_soft },
+            pal.primary_soft,
         );
 
         state.hit_zones.push(HitZone {
@@ -511,7 +549,7 @@ impl Renderer {
         let cx = ox + 14.0;
         let cy = oy + 41.0;
         let cw = iw - 28.0;
-        let ch = ih - 62.0; // ~148 px logical height
+        let ch = ih - 68.0; // generous breathing room above footer
 
         match state.tab {
             Tab::Player => self.draw_tab_player(pm, cx, cy, cw, ch, s, alpha, state, pal),
@@ -817,9 +855,9 @@ impl Renderer {
         let fg = a(if active { pal.on_primary } else { pal.text });
         let muted = a(if active { pal.on_primary.with_alpha(200) } else { pal.text_muted });
         fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 18.0 * s, bg);
-        icon(pm, (x + 22.0) * s, (y + h * 0.5) * s, fg);
-        self.draw_text(pm, title, (x + 38.0) * s, (y + 13.0) * s, 11.0 * s, true, fg, (w - 44.0) * s);
-        self.draw_text(pm, sub, (x + 38.0) * s, (y + 30.0) * s, 9.6 * s, false, muted, (w - 44.0) * s);
+        icon(pm, (x + 21.0) * s, (y + h * 0.5) * s, fg);
+        self.draw_text(pm, title, (x + 37.0) * s, (y + 13.5) * s, 11.0 * s, true, fg, (w - 44.0) * s);
+        self.draw_text(pm, sub, (x + 37.0) * s, (y + 30.5) * s, 9.6 * s, false, muted, (w - 44.0) * s);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -888,10 +926,14 @@ impl Renderer {
         let cw = (w - gap) * 0.5;
         let ch = (h - gap) * 0.5;
 
-        let cpu_data: Vec<f32> = state.metrics.cpu_hist.values.iter().copied().collect();
-        let gpu_data: Vec<f32> = state.metrics.gpu_hist.values.iter().copied().collect();
-        let net_data: Vec<f32> = state.metrics.net_hist.values.iter().copied().collect();
-        let bat_data: Vec<f32> = state.metrics.bat_hist.values.iter().copied().collect();
+        let mut cpu_data = [0.0f32; crate::state::HISTORY_LEN];
+        let mut gpu_data = [0.0f32; crate::state::HISTORY_LEN];
+        let mut net_data = [0.0f32; crate::state::HISTORY_LEN];
+        let mut bat_data = [0.0f32; crate::state::HISTORY_LEN];
+        state.metrics.cpu_hist.copy_ordered(&mut cpu_data);
+        state.metrics.gpu_hist.copy_ordered(&mut gpu_data);
+        state.metrics.net_hist.copy_ordered(&mut net_data);
+        state.metrics.bat_hist.copy_ordered(&mut bat_data);
 
         let cpu_val = format!("{:.0}%", state.metrics.cpu_pct);
         let gpu_val = format!("{:.0}%", state.metrics.gpu_pct);
@@ -1204,7 +1246,7 @@ impl Renderer {
                 self.font_reg.as_ref()
             }?;
             let (metrics, bitmap) = font.rasterize(ch, size_key as f32 * 0.25);
-            if self.glyph_cache.len() > 2048 {
+            if self.glyph_cache.len() >= 512 {
                 self.glyph_cache.clear();
             }
             self.glyph_cache.insert(key, (metrics, bitmap));
@@ -1414,6 +1456,88 @@ fn draw_scallop(
         paint.set_color(color.to_skia());
         paint.anti_alias = true;
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scallop_masked(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    amp_ratio: f32,
+    lobes: usize,
+    rotation: f32,
+    color: Color,
+    mask: &Mask,
+) {
+    if color.a == 0 {
+        return;
+    }
+    let steps = 64;
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let theta = (i as f32 / steps as f32) * 2.0 * PI;
+        let r = radius * (1.0 + amp_ratio * (lobes as f32 * theta).cos());
+        let a = theta + rotation;
+        let px = cx + r * a.cos();
+        let py = cy + r * a.sin();
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color.to_skia());
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), Some(mask));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rotated_round_square_masked(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    corner: f32,
+    angle_rad: f32,
+    color: Color,
+    mask: &Mask,
+) {
+    if color.a == 0 {
+        return;
+    }
+    if let Some(p) = rounded_rect_path(-half, -half, half * 2.0, half * 2.0, corner) {
+        let mut paint = Paint::default();
+        paint.set_color(color.to_skia());
+        paint.anti_alias = true;
+        let tf = Transform::from_rotate(angle_rad.to_degrees()).post_translate(cx, cy);
+        pm.fill_path(&p, &paint, FillRule::Winding, tf, Some(mask));
+    }
+}
+
+fn draw_sparkle_masked(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, mask: &Mask) {
+    if color.a == 0 {
+        return;
+    }
+    let inner = r * 0.28;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - r);
+    pb.quad_to(cx + inner, cy - inner, cx + r, cy);
+    pb.quad_to(cx + inner, cy + inner, cx, cy + r);
+    pb.quad_to(cx - inner, cy + inner, cx - r, cy);
+    pb.quad_to(cx - inner, cy - inner, cx, cy - r);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color.to_skia());
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), Some(mask));
     }
 }
 

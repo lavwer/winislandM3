@@ -9,7 +9,7 @@ pub const HISTORY_LEN: usize = 60;
 // Fixed transparent canvas size in LOGICAL pixels (multiplied by dpi_scale).
 // The HWND stays locked at this size — NEVER resized during animations (zero flicker!).
 pub const CANVAS_W: f32 = 508.0;
-pub const CANVAS_H: f32 = 232.0;
+pub const CANVAS_H: f32 = 246.0;
 pub const TOP_MARGIN_LOGICAL: f32 = 6.0;
 
 // Sleek, slimmed-down Material 3 Expressive island sizes (logical px)
@@ -17,12 +17,12 @@ pub const COLLAPSED_W: f32 = 190.0;
 pub const COLLAPSED_H: f32 = 30.0;
 pub const COLLAPSED_R: f32 = 15.0;
 
-pub const TOAST_W: f32 = 244.0;
-pub const TOAST_H: f32 = 34.0;
-pub const TOAST_R: f32 = 17.0;
+pub const TOAST_W: f32 = 240.0;
+pub const TOAST_H: f32 = 32.0;
+pub const TOAST_R: f32 = 16.0;
 
 pub const EXPANDED_W: f32 = 480.0;
-pub const EXPANDED_H: f32 = 210.0;
+pub const EXPANDED_H: f32 = 224.0;
 pub const EXPANDED_R: f32 = 24.0;
 
 // Header tab geometry (logical px inside expanded island)
@@ -141,23 +141,27 @@ pub struct HitZone {
 
 #[derive(Debug, Clone)]
 pub struct RingHistory {
-    pub values: VecDeque<f32>,
+    values: [f32; HISTORY_LEN],
+    head: usize,
 }
 
 impl RingHistory {
-    pub fn new() -> Self {
-        let mut values = VecDeque::with_capacity(HISTORY_LEN);
-        for _ in 0..HISTORY_LEN {
-            values.push_back(0.0);
+    pub const fn new() -> Self {
+        Self {
+            values: [0.0; HISTORY_LEN],
+            head: 0,
         }
-        Self { values }
     }
 
     pub fn push(&mut self, v: f32) {
-        if self.values.len() >= HISTORY_LEN {
-            self.values.pop_front();
+        self.values[self.head] = v;
+        self.head = (self.head + 1) % HISTORY_LEN;
+    }
+
+    pub fn copy_ordered(&self, out: &mut [f32; HISTORY_LEN]) {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.values[(self.head + i) % HISTORY_LEN];
         }
-        self.values.push_back(v);
     }
 }
 
@@ -441,9 +445,13 @@ impl AppState {
     }
 
     pub fn show_volume_toast(&mut self) {
-        if self.mode != IslandMode::Expanded {
+        if self.mode == IslandMode::ToastVolume {
+            // Extend deadline cleanly without resetting springs
+            self.toast_until = Some(Instant::now() + std::time::Duration::from_millis(2000));
+            self.dirty = true;
+        } else if self.mode != IslandMode::Expanded {
             self.set_mode(IslandMode::ToastVolume);
-            self.toast_until = Some(Instant::now() + std::time::Duration::from_millis(2500));
+            self.toast_until = Some(Instant::now() + std::time::Duration::from_millis(2000));
         }
     }
 
