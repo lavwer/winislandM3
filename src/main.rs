@@ -63,7 +63,7 @@ mod app {
     use crate::sys_worker::{SysWorkerHandle, WorkerCmd};
     use crate::theme::Tone;
     use crate::win_util::{
-        open_path_with_shell, play_timer_chime, to_wide_null, LayeredSurface,
+        open_path_with_shell, play_timer_chime, to_wide_null, trim_working_set, LayeredSurface,
     };
 
     const TIMER_FRAME: usize = 1;
@@ -189,6 +189,7 @@ mod app {
         current_interval_ms: u32,
         last_perf_check: Instant,
         last_clip_check: Instant,
+        last_trim: Instant,
         first_telemetry_seen: bool,
         prev_charging: bool,
         prev_volume: f32,
@@ -229,6 +230,7 @@ mod app {
                 current_interval_ms: 16,
                 last_perf_check: Instant::now() - Duration::from_secs(5),
                 last_clip_check: Instant::now() - Duration::from_secs(5),
+                last_trim: Instant::now(),
                 first_telemetry_seen: false,
                 prev_charging: false,
                 prev_volume: 0.5,
@@ -311,11 +313,11 @@ mod app {
             let mut need_redraw = self.state.dirty;
 
             // Advance smooth critically damped springs
-            let mw = self.state.w_spring.step(dt, 260.0, 32.0);
-            let mh = self.state.h_spring.step(dt, 260.0, 32.0);
-            let mr = self.state.r_spring.step(dt, 260.0, 32.0);
-            let ma = self.state.content_alpha.step_unit(dt, 280.0, 32.0);
-            let mt = self.state.tab_x_spring.step(dt, 320.0, 34.0);
+            let mw = self.state.w_spring.step(dt, 460.0, 43.0);
+            let mh = self.state.h_spring.step(dt, 460.0, 43.0);
+            let mr = self.state.r_spring.step(dt, 460.0, 43.0);
+            let ma = self.state.content_alpha.step_unit(dt, 520.0, 46.0);
+            let mt = self.state.tab_x_spring.step(dt, 520.0, 46.0);
             if mw || mh || mr || ma || mt {
                 need_redraw = true;
             }
@@ -398,8 +400,8 @@ mod app {
                     if t != self.state.media_title {
                         need_redraw = true;
                     }
-                    self.state.media_title = t;
-                    self.state.media_artist = a;
+                    self.state.media_title = t.chars().take(80).collect();
+                    self.state.media_artist = a.chars().take(80).collect();
                 }
 
                 if !self.first_telemetry_seen {
@@ -416,7 +418,7 @@ mod app {
                         self.ensure_visible();
                         need_redraw = true;
                     }
-                    let vol_changed = (snap.volume - self.prev_volume).abs() > 0.015;
+                    let vol_changed = (snap.volume - self.prev_volume).abs() >= 0.01;
                     let mute_changed = snap.muted != self.prev_muted;
                     if (vol_changed || mute_changed) && self.state.dragging_slider.is_none() {
                         self.state.volume = snap.volume;
@@ -439,8 +441,9 @@ mod app {
                     if txt != self.state.last_clipboard_seen {
                         self.state.last_clipboard_seen = txt.clone();
                         self.state.clipboard_history.retain(|x| x != &txt);
-                        self.state.clipboard_history.push_front(txt);
-                        if self.state.clipboard_history.len() > 10 {
+                        let clipped: String = txt.chars().take(256).collect();
+                        self.state.clipboard_history.push_front(clipped);
+                        if self.state.clipboard_history.len() > 12 {
                             self.state.clipboard_history.pop_back();
                         }
                         if self.state.mode == IslandMode::Expanded && self.state.tab == Tab::Shelf {
@@ -461,9 +464,22 @@ mod app {
                 }
             }
 
+            self.worker.set_stats_visible(
+                self.island_visible
+                    && self.state.mode == IslandMode::Expanded
+                    && self.state.tab == Tab::Stats,
+            );
             // Only invoke UpdateLayeredWindow when something actually changed!
             if need_redraw && self.island_visible {
                 self.redraw();
+            }
+            // Periodically trim unused heap pages when collapsed & idle
+            if !self.state.is_animating()
+                && self.state.mode == IslandMode::Collapsed
+                && self.last_trim.elapsed() >= Duration::from_secs(30)
+            {
+                self.last_trim = now;
+                trim_working_set();
             }
             self.update_timer_interval();
         }
@@ -673,7 +689,7 @@ mod app {
                 }
                 Action::SliderBrightness => {
                     self.state.brightness = v;
-                    self.worker.send(WorkerCmd::SetBrightness(v));
+                    self.worker.set_brightness(v);
                 }
                 _ => {}
             }
@@ -696,7 +712,7 @@ mod app {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| s.clone());
-                        if !self.state.shelf.iter().any(|x| x.path == path) {
+                        if self.state.shelf.len() < 20 && !self.state.shelf.iter().any(|x| x.path == path) {
                             self.state.shelf.push(ShelfItem {
                                 path,
                                 display_name: name,
@@ -900,7 +916,19 @@ mod app {
                 }
                 WM_LBUTTONUP => {
                     if !ptr.is_null() {
-                        (*ptr).state.dragging_slider = None;
+                        if let Some(slider) = (*ptr).state.dragging_slider.take() {
+                            match slider {
+                                Action::SliderBrightness => {
+                                    (*ptr).worker.set_brightness((*ptr).state.brightness);
+                                }
+                                Action::SliderVolume => {
+                                    (*ptr).ignore_vol_toast_until =
+                                        Instant::now() + Duration::from_millis(500);
+                                    (*ptr).worker.send(WorkerCmd::SetVolume((*ptr).state.volume));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     LRESULT(0)
                 }
@@ -929,6 +957,7 @@ mod app {
                         && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
                         && (*ptr).state.mode == IslandMode::Expanded
                         && !(*ptr).state.tone_menu_open
+                        && (*ptr).state.tab != Tab::Shelf
                     {
                         (*ptr).state.set_mode(IslandMode::Collapsed);
                         (*ptr).redraw();
@@ -940,6 +969,7 @@ mod app {
                     let _ = KillTimer(hwnd, TIMER_FRAME);
                     if !ptr.is_null() {
                         let host = Box::from_raw(ptr);
+                        host.worker.stop_brightness();
                         host.worker.send(WorkerCmd::Shutdown);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         drop(host);

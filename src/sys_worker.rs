@@ -1,6 +1,9 @@
 use std::os::windows::process::CommandExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,6 @@ pub enum WorkerCmd {
     SetMute(bool),
     ToggleWifi(bool),
     ToggleBluetooth(bool),
-    SetBrightness(f32),
     Shutdown,
 }
 
@@ -46,27 +48,56 @@ pub struct TelemetrySnapshot {
 pub struct SysWorkerHandle {
     pub cmd_tx: Sender<WorkerCmd>,
     pub snap_rx: Receiver<TelemetrySnapshot>,
+    /// Coalescing (last-write-wins) brightness slot: -1 means idle, 5..=100 is pending %
+    pending_brightness: Arc<AtomicI32>,
+    stats_visible: Arc<AtomicBool>,
     _join: Option<thread::JoinHandle<()>>,
+    _bri_join: Option<thread::JoinHandle<()>>,
 }
 
 impl SysWorkerHandle {
     pub fn start() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (snap_tx, snap_rx) = mpsc::channel::<TelemetrySnapshot>();
+        let pending_brightness = Arc::new(AtomicI32::new(-1));
+        let stats_visible = Arc::new(AtomicBool::new(false));
+        let stats_flag = Arc::clone(&stats_visible);
+
+        let bri_slot = Arc::clone(&pending_brightness);
+        let bri_join = thread::spawn(move || {
+            brightness_worker(bri_slot);
+        });
 
         let join = thread::spawn(move || {
-            worker_loop(cmd_rx, snap_tx);
+            worker_loop(cmd_rx, snap_tx, stats_flag);
         });
 
         Self {
             cmd_tx,
             snap_rx,
+            pending_brightness,
+            stats_visible,
             _join: Some(join),
+            _bri_join: Some(bri_join),
         }
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Last-write-wins brightness update: never queues laggy PowerShell invocations.
+    pub fn set_brightness(&self, level: f32) {
+        let pct = (level.clamp(0.05, 1.0) * 100.0).round() as i32;
+        self.pending_brightness.store(pct.clamp(5, 100), Ordering::Relaxed);
+    }
+
+    pub fn set_stats_visible(&self, visible: bool) {
+        self.stats_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn stop_brightness(&self) {
+        self.pending_brightness.store(-2, Ordering::Relaxed);
     }
 
     pub fn drain_latest(&self) -> Option<TelemetrySnapshot> {
@@ -75,6 +106,38 @@ impl SysWorkerHandle {
             latest = Some(s);
         }
         latest
+    }
+}
+
+/// Dedicated coalesced brightness worker:
+/// Polls the single AtomicI32 slot, throttled to ~100 ms so dragging is silky smooth
+/// and only the latest target value is ever applied to the monitor.
+fn brightness_worker(slot: Arc<AtomicI32>) {
+    let mut last_applied: i32 = -1;
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        let val = slot.load(Ordering::Relaxed);
+        if val == -2 {
+            break;
+        }
+        if val >= 0 && last_sent.elapsed() >= Duration::from_millis(100) {
+            let pct = slot.swap(-1, Ordering::Relaxed);
+            if pct == -2 {
+                break;
+            }
+            if pct >= 5 && pct != last_applied {
+                last_applied = pct;
+                last_sent = Instant::now();
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let script = format!(
+                        "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue).WmiSetBrightness(1, {pct})"
+                    );
+                    let _ = run_hidden_powershell(&script);
+                }));
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -101,12 +164,18 @@ impl AudioController {
         if self.endpoint.is_none() {
             self.endpoint = Self::acquire();
         }
-        let ep = self.endpoint.as_ref()?;
-        unsafe {
+        let attempt = |ep: &IAudioEndpointVolume| unsafe {
             let vol = ep.GetMasterVolumeLevelScalar().ok()?;
             let muted = ep.GetMute().ok()?.as_bool();
             Some((vol.clamp(0.0, 1.0), muted))
+        };
+        if let Some(ep) = self.endpoint.as_ref() {
+            if let Some(v) = attempt(ep) {
+                return Some(v);
+            }
         }
+        self.endpoint = Self::acquire();
+        self.endpoint.as_ref().and_then(attempt)
     }
 
     fn set_volume(&mut self, vol: f32) {
@@ -124,9 +193,21 @@ impl AudioController {
         if self.endpoint.is_none() {
             self.endpoint = Self::acquire();
         }
-        if let Some(ep) = self.endpoint.as_ref() {
-            unsafe {
-                let _ = ep.SetMute(mute, std::ptr::null());
+        let ok = if let Some(ep) = self.endpoint.as_ref() {
+            unsafe { ep.SetMute(mute, std::ptr::null()).is_ok() }
+        } else {
+            false
+        };
+        if !ok {
+            // Re-acquire once in case audio device switched, else fallback to VK_VOLUME_MUTE
+            self.endpoint = Self::acquire();
+            let retry_ok = if let Some(ep) = self.endpoint.as_ref() {
+                unsafe { ep.SetMute(mute, std::ptr::null()).is_ok() }
+            } else {
+                false
+            };
+            if !retry_ok {
+                media::toggle_mute_vk();
             }
         }
     }
@@ -208,12 +289,11 @@ impl NetSampler {
                 return (0, 0);
             }
             let table = &*table_ptr;
-            let count = table.dwNumEntries as usize;
+            let count = (table.dwNumEntries as usize).min(256);
             let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
             let mut rx: u64 = 0;
             let mut tx: u64 = 0;
             for row in rows {
-                // Skip loopback (type 24 = MIB_IF_TYPE_LOOPBACK)
                 if row.dwType == 24 {
                     continue;
                 }
@@ -228,23 +308,12 @@ impl NetSampler {
         let now = Instant::now();
         let dt = now.duration_since(self.prev_time).as_secs_f32().max(0.1);
         let (rx, tx) = Self::read_bytes();
-        let d_rx = if rx >= self.prev_rx {
-            rx - self.prev_rx
-        } else {
-            0
-        };
-        let d_tx = if tx >= self.prev_tx {
-            tx - self.prev_tx
-        } else {
-            0
-        };
+        let d_rx = rx.saturating_sub(self.prev_rx);
+        let d_tx = tx.saturating_sub(self.prev_tx);
         self.prev_rx = rx;
         self.prev_tx = tx;
         self.prev_time = now;
-        (
-            (d_rx as f32 / 1024.0) / dt,
-            (d_tx as f32 / 1024.0) / dt,
-        )
+        ((d_rx as f32 / 1024.0) / dt, (d_tx as f32 / 1024.0) / dt)
     }
 }
 
@@ -279,33 +348,27 @@ fn run_hidden_powershell(script: &str) -> Option<String> {
 
 fn spawn_wifi_toggle(enable: bool) {
     thread::spawn(move || {
-        let action = if enable { "Enable-NetAdapter" } else { "Disable-NetAdapter" };
-        let script = format!(
-            "Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\\.11' -or $_.Name -match 'Wi-Fi|Беспроводн' }} | {action} -Confirm:$false -ErrorAction SilentlyContinue"
-        );
-        let _ = run_hidden_powershell(&script);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let action = if enable { "Enable-NetAdapter" } else { "Disable-NetAdapter" };
+            let script = format!(
+                "Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\\.11' -or $_.Name -match 'Wi-Fi|Беспроводн' }} | {action} -Confirm:$false -ErrorAction SilentlyContinue"
+            );
+            let _ = run_hidden_powershell(&script);
+        }));
     });
 }
 
 fn spawn_bluetooth_toggle(enable: bool) {
     thread::spawn(move || {
-        let state = if enable { "On" } else { "Off" };
-        let script = format!(
-            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-             $radios = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::GetRadiosAsync().GetAwaiter().GetResult(); \
-             foreach ($r in $radios) {{ if ($r.Kind -eq 'Bluetooth') {{ $null = $r.SetStateAsync('{state}').GetAwaiter().GetResult() }} }}"
-        );
-        let _ = run_hidden_powershell(&script);
-    });
-}
-
-fn spawn_set_brightness(level: f32) {
-    let pct = (level.clamp(0.05, 1.0) * 100.0).round() as i32;
-    thread::spawn(move || {
-        let script = format!(
-            "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue).WmiSetBrightness(1, {pct})"
-        );
-        let _ = run_hidden_powershell(&script);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let state = if enable { "On" } else { "Off" };
+            let script = format!(
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+                 $radios = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::GetRadiosAsync().GetAwaiter().GetResult(); \
+                 foreach ($r in $radios) {{ if ($r.Kind -eq 'Bluetooth') {{ $null = $r.SetStateAsync('{state}').GetAwaiter().GetResult() }} }}"
+            );
+            let _ = run_hidden_powershell(&script);
+        }));
     });
 }
 
@@ -317,7 +380,7 @@ fn read_gpu_pct_quick() -> Option<f32> {
     normalized.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
 }
 
-fn worker_loop(cmd_rx: Receiver<WorkerCmd>, snap_tx: Sender<TelemetrySnapshot>) {
+fn worker_loop(cmd_rx: Receiver<WorkerCmd>, snap_tx: Sender<TelemetrySnapshot>, stats_visible: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -334,21 +397,14 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, snap_tx: Sender<TelemetrySnapshot>) 
     let mut last_media_poll = Instant::now() - Duration::from_secs(5);
     let mut cached_media: Option<(String, String)> = None;
 
-    let mut last_bri_sent = Instant::now() - Duration::from_secs(5);
-    let mut pending_bri: Option<f32> = None;
-
     let mut running = true;
     while running {
-        // Drain commands immediately
         loop {
             match cmd_rx.try_recv() {
                 Ok(WorkerCmd::SetVolume(v)) => audio.set_volume(v),
                 Ok(WorkerCmd::SetMute(m)) => audio.set_mute(m),
                 Ok(WorkerCmd::ToggleWifi(on)) => spawn_wifi_toggle(on),
                 Ok(WorkerCmd::ToggleBluetooth(on)) => spawn_bluetooth_toggle(on),
-                Ok(WorkerCmd::SetBrightness(b)) => {
-                    pending_bri = Some(b);
-                }
                 Ok(WorkerCmd::Shutdown) => {
                     running = false;
                     break;
@@ -364,31 +420,21 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, snap_tx: Sender<TelemetrySnapshot>) 
             break;
         }
 
-        // Throttle brightness WMI calls so dragging stays silky smooth
-        if let Some(b) = pending_bri {
-            if last_bri_sent.elapsed() >= Duration::from_millis(160) {
-                spawn_set_brightness(b);
-                pending_bri = None;
-                last_bri_sent = Instant::now();
-            }
-        }
-
-        // Non-blocking GPU counter poll every 4 seconds
         while let Ok(g) = gpu_rx.try_recv() {
             last_gpu_pct = g;
             gpu_busy = false;
         }
-        if !gpu_busy && last_gpu_poll.elapsed() >= Duration::from_secs(4) {
+        if stats_visible.load(Ordering::Relaxed) && !gpu_busy && last_gpu_poll.elapsed() >= Duration::from_secs(5) {
             gpu_busy = true;
             last_gpu_poll = Instant::now();
             let tx = gpu_tx.clone();
             thread::spawn(move || {
-                let v = read_gpu_pct_quick().unwrap_or(0.0);
+                let v = catch_unwind(AssertUnwindSafe(|| read_gpu_pct_quick().unwrap_or(0.0)))
+                    .unwrap_or(0.0);
                 let _ = tx.send(v);
             });
         }
 
-        // Poll active media title every ~1.5s
         if last_media_poll.elapsed() >= Duration::from_millis(1500) {
             cached_media = media::detect_now_playing();
             last_media_poll = Instant::now();
@@ -418,7 +464,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, snap_tx: Sender<TelemetrySnapshot>) 
             media_artist,
         });
 
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(120));
     }
 
     unsafe {
