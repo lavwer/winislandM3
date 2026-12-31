@@ -6,6 +6,31 @@ use crate::theme::Tone;
 
 pub const HISTORY_LEN: usize = 60;
 
+// Fixed transparent canvas size in LOGICAL pixels (multiplied by dpi_scale).
+// The HWND stays locked at this size — NEVER resized during animations (zero flicker!).
+pub const CANVAS_W: f32 = 508.0;
+pub const CANVAS_H: f32 = 232.0;
+pub const TOP_MARGIN_LOGICAL: f32 = 6.0;
+
+// Sleek, slimmed-down Material 3 Expressive island sizes (logical px)
+pub const COLLAPSED_W: f32 = 190.0;
+pub const COLLAPSED_H: f32 = 30.0;
+pub const COLLAPSED_R: f32 = 15.0;
+
+pub const TOAST_W: f32 = 244.0;
+pub const TOAST_H: f32 = 34.0;
+pub const TOAST_R: f32 = 17.0;
+
+pub const EXPANDED_W: f32 = 480.0;
+pub const EXPANDED_H: f32 = 210.0;
+pub const EXPANDED_R: f32 = 24.0;
+
+// Header tab geometry (logical px inside expanded island)
+pub const TAB_START_X: f32 = 14.0;
+pub const TAB_W: f32 = 64.0;
+pub const TAB_GAP: f32 = 5.0;
+pub const TAB_H: f32 = 24.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandMode {
     Collapsed,
@@ -32,6 +57,20 @@ impl Tab {
         Tab::Timer,
     ];
 
+    pub fn index(self) -> usize {
+        match self {
+            Tab::Player => 0,
+            Tab::Controls => 1,
+            Tab::Stats => 2,
+            Tab::Shelf => 3,
+            Tab::Timer => 4,
+        }
+    }
+
+    pub fn target_offset_x(self) -> f32 {
+        TAB_START_X + (self.index() as f32) * (TAB_W + TAB_GAP)
+    }
+
     pub fn label_ru(self) -> &'static str {
         match self {
             Tab::Player => "Плеер",
@@ -43,7 +82,7 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RectF {
     pub x: f32,
     pub y: f32,
@@ -95,6 +134,7 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 pub struct HitZone {
+    /// Stored in LOGICAL canvas coordinates (divided by dpi_scale on hit test)
     pub rect: RectF,
     pub action: Action,
 }
@@ -191,6 +231,7 @@ pub struct StopwatchState {
     pub running: bool,
 }
 
+/// Critically damped smooth spring (zero overshoot jitter, silky M3 Expressive motion)
 #[derive(Debug, Clone)]
 pub struct Spring {
     pub value: f32,
@@ -214,7 +255,22 @@ impl Spring {
         self.value += self.velocity * dt;
 
         let settled =
-            (self.target - self.value).abs() < 0.003 && self.velocity.abs() < 0.008;
+            (self.target - self.value).abs() < 0.08 && self.velocity.abs() < 0.25;
+        if settled {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+        !settled
+    }
+
+    pub fn step_unit(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
+        let force = (self.target - self.value) * stiffness;
+        let accel = force - self.velocity * damping;
+        self.velocity += accel * dt;
+        self.value += self.velocity * dt;
+
+        let settled =
+            (self.target - self.value).abs() < 0.004 && self.velocity.abs() < 0.01;
         if settled {
             self.value = self.target;
             self.velocity = 0.0;
@@ -236,13 +292,22 @@ pub struct AppState {
     pub dark: bool,
     pub tone_menu_open: bool,
 
-    // Animation springs
+    // DPI scale (dpi / 96.0)
+    pub dpi_scale: f32,
+    pub dirty: bool,
+
+    // Animation springs (logical pixels)
     pub w_spring: Spring,
     pub h_spring: Spring,
     pub r_spring: Spring,
+    pub content_alpha: Spring,
+    pub tab_x_spring: Spring,
     pub anim_time: f32,
     pub wave_phase: f32,
     pub last_tick: Instant,
+
+    // Current rendered pill bounds in logical canvas coordinates (for WM_NCHITTEST)
+    pub current_pill_rect: RectF,
 
     // Toast deadlines
     pub toast_until: Option<Instant>,
@@ -280,12 +345,13 @@ pub struct AppState {
     pub timer: TimerState,
     pub stopwatch: StopwatchState,
 
-    // Interactive hit-zones rebuilt on render
+    // Interactive hit-zones rebuilt on render (logical coords)
     pub hit_zones: Vec<HitZone>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(dpi_scale: f32) -> Self {
+        let init_x = (CANVAS_W - COLLAPSED_W) * 0.5;
         Self {
             mode: IslandMode::Collapsed,
             tab: Tab::Player,
@@ -293,12 +359,19 @@ impl AppState {
             dark: true,
             tone_menu_open: false,
 
-            w_spring: Spring::new(220.0),
-            h_spring: Spring::new(40.0),
-            r_spring: Spring::new(20.0),
+            dpi_scale: dpi_scale.clamp(0.75, 4.0),
+            dirty: true,
+
+            w_spring: Spring::new(COLLAPSED_W),
+            h_spring: Spring::new(COLLAPSED_H),
+            r_spring: Spring::new(COLLAPSED_R),
+            content_alpha: Spring::new(0.0),
+            tab_x_spring: Spring::new(Tab::Player.target_offset_x()),
             anim_time: 0.0,
             wave_phase: 0.0,
             last_tick: Instant::now(),
+
+            current_pill_rect: RectF::new(init_x, 2.0, COLLAPSED_W, COLLAPSED_H),
 
             toast_until: None,
             toast_power_connected: false,
@@ -307,7 +380,7 @@ impl AppState {
             low_fps_reason: "",
 
             media_title: "Нет активного трека".to_string(),
-            media_artist: "Запустите Spotify / YouTube / VLC".to_string(),
+            media_artist: "Spotify / YouTube / VLC".to_string(),
             media_playing: false,
             media_progress: 0.35,
 
@@ -335,19 +408,28 @@ impl AppState {
 
     pub fn set_mode(&mut self, mode: IslandMode) {
         self.mode = mode;
+        self.dirty = true;
         if mode != IslandMode::Expanded {
             self.tone_menu_open = false;
             self.dragging_slider = None;
         }
-        let (w, h, r) = match mode {
-            IslandMode::Collapsed => (224.0, 40.0, 20.0),
-            IslandMode::ToastPower => (290.0, 52.0, 26.0),
-            IslandMode::ToastVolume => (290.0, 52.0, 26.0),
-            IslandMode::Expanded => (504.0, 272.0, 32.0),
+        let (w, h, r, ca) = match mode {
+            IslandMode::Collapsed => (COLLAPSED_W, COLLAPSED_H, COLLAPSED_R, 0.0),
+            IslandMode::ToastPower => (TOAST_W, TOAST_H, TOAST_R, 1.0),
+            IslandMode::ToastVolume => (TOAST_W, TOAST_H, TOAST_R, 1.0),
+            IslandMode::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_R, 1.0),
         };
         self.w_spring.target = w;
         self.h_spring.target = h;
         self.r_spring.target = r;
+        self.content_alpha.target = ca;
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.tab_x_spring.target = tab.target_offset_x();
+        self.tone_menu_open = false;
+        self.dirty = true;
     }
 
     pub fn show_power_toast(&mut self, charging: bool) {
@@ -366,10 +448,13 @@ impl AppState {
     }
 
     pub fn is_animating(&self) -> bool {
-        let springs_moving = (self.w_spring.value - self.w_spring.target).abs() > 0.2
-            || (self.h_spring.value - self.h_spring.target).abs() > 0.2
-            || self.w_spring.velocity.abs() > 0.1
-            || self.h_spring.velocity.abs() > 0.1;
+        let springs_moving = (self.w_spring.value - self.w_spring.target).abs() > 0.1
+            || (self.h_spring.value - self.h_spring.target).abs() > 0.1
+            || (self.r_spring.value - self.r_spring.target).abs() > 0.1
+            || (self.tab_x_spring.value - self.tab_x_spring.target).abs() > 0.2
+            || (self.content_alpha.value - self.content_alpha.target).abs() > 0.01
+            || self.w_spring.velocity.abs() > 0.2
+            || self.h_spring.velocity.abs() > 0.2;
         springs_moving
             || self.mode != IslandMode::Collapsed
             || self.timer.running

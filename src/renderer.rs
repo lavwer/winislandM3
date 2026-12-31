@@ -1,16 +1,25 @@
+use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-use crate::state::{Action, AppState, HitZone, IslandMode, RectF, Tab};
+use crate::state::{
+    Action, AppState, HitZone, IslandMode, RectF, Tab, CANVAS_W, TAB_H, TAB_W,
+};
 use crate::theme::{Color, Palette, Tone};
+
+type GlyphKey = (char, u32, bool);
 
 pub struct Renderer {
     font_reg: Option<Font>,
     font_bold: Option<Font>,
+    glyph_cache: HashMap<GlyphKey, (Metrics, Vec<u8>)>,
+    pixmap: Option<Pixmap>,
+    pm_w: u32,
+    pm_h: u32,
 }
 
 impl Renderer {
@@ -41,75 +50,116 @@ impl Renderer {
         Self {
             font_reg,
             font_bold,
+            glyph_cache: HashMap::with_capacity(512),
+            pixmap: None,
+            pm_w: 0,
+            pm_h: 0,
         }
     }
 
-    pub fn render(&self, state: &mut AppState) -> (Pixmap, i32, i32) {
-        let pal = Palette::from(state.tone, state.dark);
-        let pad = 8.0f32;
-        let iw = state.w_spring.value.max(160.0);
-        let ih = state.h_spring.value.max(36.0);
-        let ir = state.r_spring.value.min(ih * 0.5).max(12.0);
+    fn ensure_pixmap(&mut self, w: u32, h: u32) -> Option<&mut Pixmap> {
+        let w = w.max(4);
+        let h = h.max(4);
+        if self.pixmap.is_none() || self.pm_w != w || self.pm_h != h {
+            self.pixmap = Pixmap::new(w, h);
+            self.pm_w = w;
+            self.pm_h = h;
+        }
+        if let Some(pm) = self.pixmap.as_mut() {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            return Some(pm);
+        }
+        None
+    }
 
-        let cw = (iw + pad * 2.0).ceil() as u32;
-        let ch = (ih + pad * 2.0).ceil() as u32;
-        let mut pixmap = Pixmap::new(cw, ch).unwrap_or_else(|| {
-            // Safe tiny fallback allocation
-            Pixmap::new(4, 4).expect("pixmap 4x4")
-        });
+    /// Renders onto the reusable full-canvas Pixmap of exact physical size (canvas_w x canvas_h).
+    /// Returns raw premultiplied RGBA bytes for LayeredSurface::present().
+    pub fn render(&mut self, state: &mut AppState, canvas_w_px: u32, canvas_h_px: u32) -> Option<&[u8]> {
+        let s = state.dpi_scale.clamp(0.75, 4.0);
+        let pal = Palette::from(state.tone, state.dark);
+
+        let iw = state.w_spring.value.clamp(120.0, CANVAS_W - 8.0);
+        let ih = state.h_spring.value.clamp(26.0, 224.0);
+        let ir = state.r_spring.value.min(ih * 0.5).max(10.0);
+
+        // Center pill horizontally at the top of the fixed transparent canvas
+        let ox = ((CANVAS_W - iw) * 0.5).round();
+        let oy = 2.0f32;
+        state.current_pill_rect = RectF::new(ox, oy, iw, ih);
 
         state.hit_zones.clear();
         state.vol_slider_rect = None;
         state.bri_slider_rect = None;
 
-        let ox = pad;
-        let oy = pad;
+        // Avoid borrowing self while drawing text: detach pixmap temporarily
+        self.ensure_pixmap(canvas_w_px, canvas_h_px)?;
+        let mut pm = self.pixmap.take()?;
 
-        // Soft matte outer shadow (minimal, fast, no heavy blur)
+        // Subtle outer drop shadow (strictly clipped within transparent canvas margin)
         fill_rounded_rect(
-            &mut pixmap,
-            ox,
-            oy + 2.5,
-            iw,
-            ih,
-            ir,
-            Color::rgba(0, 0, 0, if pal.is_dark { 95 } else { 42 }),
+            &mut pm,
+            (ox * s).round(),
+            ((oy + 2.0) * s).round(),
+            (iw * s).round(),
+            (ih * s).round(),
+            ir * s,
+            Color::rgba(0, 0, 0, if pal.is_dark { 85 } else { 38 }),
         );
 
         // Main solid matte M3 Expressive pill body
-        fill_rounded_rect(&mut pixmap, ox, oy, iw, ih, ir, pal.bg);
+        fill_rounded_rect(
+            &mut pm,
+            (ox * s).round(),
+            (oy * s).round(),
+            (iw * s).round(),
+            (ih * s).round(),
+            ir * s,
+            pal.bg,
+        );
 
-        // Subtle decorative M3 shapes inside body (only when roomy enough)
-        if ih > 90.0 {
-            self.draw_bg_decor(&mut pixmap, ox, oy, iw, ih, state.anim_time, &pal);
+        // Subtle decorative M3 Expressive ornaments inside expanded body
+        if ih > 96.0 {
+            self.draw_bg_decor(&mut pm, ox, oy, iw, ih, s, state.anim_time, &pal);
         }
 
-        // Crisp border stroke
-        stroke_rounded_rect(&mut pixmap, ox + 0.75, oy + 0.75, iw - 1.5, ih - 1.5, ir - 0.75, 1.5, pal.bg_border);
+        // Crisp hairline border snapped to physical pixels
+        let bw = (1.2 * s).max(1.0);
+        stroke_rounded_rect(
+            &mut pm,
+            (ox * s).round() + bw * 0.5,
+            (oy * s).round() + bw * 0.5,
+            (iw * s).round() - bw,
+            (ih * s).round() - bw,
+            (ir * s - bw * 0.5).max(1.0),
+            bw,
+            pal.bg_border,
+        );
 
-        // Decide which view content to render based on current height interpolation
         match state.mode {
             IslandMode::Collapsed => {
-                self.draw_collapsed(&mut pixmap, ox, oy, iw, ih, state, &pal);
+                self.draw_collapsed(&mut pm, ox, oy, iw, ih, s, state, &pal);
             }
             IslandMode::ToastPower => {
-                self.draw_toast_power(&mut pixmap, ox, oy, iw, ih, state, &pal);
+                self.draw_toast_power(&mut pm, ox, oy, iw, ih, s, state, &pal);
             }
             IslandMode::ToastVolume => {
-                self.draw_toast_volume(&mut pixmap, ox, oy, iw, ih, state, &pal);
+                self.draw_toast_volume(&mut pm, ox, oy, iw, ih, s, state, &pal);
             }
             IslandMode::Expanded => {
-                if iw > 420.0 && ih > 200.0 {
-                    self.draw_expanded(&mut pixmap, ox, oy, iw, ih, state, &pal);
+                let alpha = state.content_alpha.value.clamp(0.0, 1.0);
+                if iw > 390.0 && ih > 150.0 && alpha > 0.15 {
+                    self.draw_expanded(&mut pm, ox, oy, iw, ih, s, alpha, state, &pal);
                 } else {
-                    self.draw_collapsed(&mut pixmap, ox, oy, iw, ih, state, &pal);
+                    self.draw_collapsed(&mut pm, ox, oy, iw, ih, s, state, &pal);
                 }
             }
         }
 
-        (pixmap, cw as i32, ch as i32)
+        self.pixmap = Some(pm);
+        self.pixmap.as_ref().map(|p| p.data())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_bg_decor(
         &self,
         pm: &mut Pixmap,
@@ -117,69 +167,119 @@ impl Renderer {
         oy: f32,
         iw: f32,
         ih: f32,
+        s: f32,
         t: f32,
         pal: &Palette,
     ) {
-        // Large scalloped cookie silhouette top-left
-        draw_scallop(pm, ox + 28.0, oy + ih - 24.0, 26.0, 0.17, 10, t * 0.25, pal.decor);
-        // Rotated rounded diamond bottom-right
-        draw_rotated_round_square(pm, ox + iw - 34.0, oy + ih - 32.0, 18.0, 5.0, 0.35 + (t * 0.15).sin() * 0.12, pal.decor);
-        // Small 4-point sparkles
-        draw_sparkle(pm, ox + iw - 68.0, oy + 62.0, 6.5, pal.primary_soft.with_alpha(if pal.is_dark { 70 } else { 85 }));
-        draw_sparkle(pm, ox + 52.0, oy + 66.0, 5.0, pal.primary_soft.with_alpha(if pal.is_dark { 55 } else { 70 }));
-        draw_sparkle(pm, ox + iw - 24.0, oy + 124.0, 4.5, pal.decor);
+        draw_scallop(
+            pm,
+            (ox + 22.0) * s,
+            (oy + ih - 18.0) * s,
+            19.0 * s,
+            0.16,
+            10,
+            t * 0.25,
+            pal.decor,
+        );
+        draw_rotated_round_square(
+            pm,
+            (ox + iw - 26.0) * s,
+            (oy + ih - 24.0) * s,
+            13.0 * s,
+            4.0 * s,
+            0.35 + (t * 0.15).sin() * 0.12,
+            pal.decor,
+        );
+        draw_sparkle(
+            pm,
+            (ox + iw - 54.0) * s,
+            (oy + 48.0) * s,
+            5.0 * s,
+            pal.primary_soft.with_alpha(if pal.is_dark { 65 } else { 80 }),
+        );
+        draw_sparkle(
+            pm,
+            (ox + 42.0) * s,
+            (oy + 50.0) * s,
+            4.0 * s,
+            pal.primary_soft.with_alpha(if pal.is_dark { 50 } else { 68 }),
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_collapsed(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         ox: f32,
         oy: f32,
         iw: f32,
         ih: f32,
+        s: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
         let cy = oy + ih * 0.5;
-        // Scalloped cookie badge on left
         draw_scallop(
             pm,
-            ox + 22.0,
-            cy,
-            11.5,
+            (ox + 16.0) * s,
+            cy * s,
+            8.5 * s,
             0.18,
             8,
             if state.media_playing { state.anim_time * 0.9 } else { 0.0 },
             pal.primary,
         );
-        // Center dot/icon inside cookie
         if state.media_playing {
-            draw_icon_note(pm, ox + 22.0, cy, 4.2, pal.on_primary);
+            draw_icon_note(pm, (ox + 16.0) * s, cy * s, 3.2 * s, pal.on_primary);
         } else {
-            fill_circle(pm, ox + 22.0, cy, 3.2, pal.on_primary);
+            fill_circle(pm, (ox + 16.0) * s, cy * s, 2.3 * s, pal.on_primary);
         }
 
-        // Center text: active media or clean WinIsland M3 title + CPU
         let label = if state.timer.running {
             format!("Таймер {}", fmt_mmss(state.timer.remaining_secs))
         } else if state.media_playing && !state.media_title.starts_with("Нет ") {
-            truncate_chars(&state.media_title, 18)
+            truncate_chars(&state.media_title, 17)
         } else {
             format!("M3 · CPU {:.0}%", state.metrics.cpu_pct)
         };
-        self.draw_text(pm, &label, ox + 42.0, cy - 6.5, 13.0, true, pal.text, 130.0);
+        self.draw_text(
+            pm,
+            &label,
+            (ox + 31.0) * s,
+            (cy - 5.8) * s,
+            11.0 * s,
+            true,
+            pal.text,
+            (iw - 78.0) * s,
+        );
 
-        // Right side mini status pill (FPS indicator when capped or battery %)
         let right_text = if state.target_fps <= 15 {
-            "15 FPS".to_string()
+            "15".to_string()
         } else if state.metrics.has_battery {
             format!("{}%", state.metrics.battery_pct)
         } else {
             "60".to_string()
         };
-        let badge_w = 40.0;
-        fill_rounded_rect(pm, ox + iw - badge_w - 8.0, cy - 10.0, badge_w, 20.0, 10.0, pal.surface_alt);
-        self.draw_text_centered(pm, &right_text, ox + iw - badge_w * 0.5 - 8.0, cy - 5.5, 10.5, true, pal.primary_soft);
+        let badge_w = 34.0;
+        let badge_h = 16.0;
+        fill_rounded_rect(
+            pm,
+            ((ox + iw - badge_w - 7.0) * s).round(),
+            ((cy - badge_h * 0.5) * s).round(),
+            (badge_w * s).round(),
+            (badge_h * s).round(),
+            badge_h * 0.5 * s,
+            pal.surface_alt,
+        );
+        self.draw_text_centered(
+            pm,
+            &right_text,
+            (ox + iw - badge_w * 0.5 - 7.0) * s,
+            (cy - 4.8) * s,
+            9.2 * s,
+            true,
+            if state.target_fps <= 15 { pal.primary } else { pal.primary_soft },
+        );
 
         state.hit_zones.push(HitZone {
             rect: RectF::new(ox, oy, iw, ih),
@@ -187,13 +287,15 @@ impl Renderer {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_toast_power(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         ox: f32,
         oy: f32,
         iw: f32,
         ih: f32,
+        s: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
@@ -203,19 +305,44 @@ impl Renderer {
         } else {
             pal.primary
         };
-        draw_scallop(pm, ox + 28.0, cy, 14.5, 0.16, 10, state.anim_time * 0.7, badge_col);
-        draw_icon_bolt(pm, ox + 28.0, cy, 6.0, Color::rgb(0xFF, 0xFF, 0xFF));
+        draw_scallop(pm, (ox + 19.0) * s, cy * s, 10.5 * s, 0.16, 10, state.anim_time * 0.7, badge_col);
+        draw_icon_bolt(pm, (ox + 19.0) * s, cy * s, 4.4 * s, Color::rgb(0xFF, 0xFF, 0xFF));
 
         let title = if state.toast_power_connected {
             "Зарядка подключена"
         } else {
             "Работа от батареи"
         };
-        self.draw_text(pm, title, ox + 52.0, cy - 7.5, 13.5, true, pal.text, 165.0);
+        self.draw_text(
+            pm,
+            title,
+            (ox + 36.0) * s,
+            (cy - 6.0) * s,
+            11.4 * s,
+            true,
+            pal.text,
+            (iw - 86.0) * s,
+        );
 
         let pct = format!("{}%", state.metrics.battery_pct);
-        fill_rounded_rect(pm, ox + iw - 58.0, cy - 12.0, 46.0, 24.0, 12.0, pal.surface_alt);
-        self.draw_text_centered(pm, &pct, ox + iw - 35.0, cy - 6.0, 12.0, true, badge_col);
+        fill_rounded_rect(
+            pm,
+            ((ox + iw - 46.0) * s).round(),
+            ((cy - 9.5) * s).round(),
+            (38.0 * s).round(),
+            (19.0 * s).round(),
+            9.5 * s,
+            pal.surface_alt,
+        );
+        self.draw_text_centered(
+            pm,
+            &pct,
+            (ox + iw - 27.0) * s,
+            (cy - 5.0) * s,
+            9.8 * s,
+            true,
+            badge_col,
+        );
 
         state.hit_zones.push(HitZone {
             rect: RectF::new(ox, oy, iw, ih),
@@ -223,43 +350,61 @@ impl Renderer {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_toast_volume(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         ox: f32,
         oy: f32,
         iw: f32,
         ih: f32,
+        s: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
         let cy = oy + ih * 0.5;
         let vol = if state.muted { 0.0 } else { state.volume.clamp(0.0, 1.0) };
-        fill_circle(pm, ox + 28.0, cy, 14.0, pal.surface_alt);
-        draw_icon_speaker(pm, ox + 28.0, cy, 6.5, pal.primary, state.muted);
+        fill_circle(pm, (ox + 19.0) * s, cy * s, 10.0 * s, pal.surface_alt);
+        draw_icon_speaker(pm, (ox + 19.0) * s, cy * s, 4.8 * s, pal.primary, state.muted);
 
-        let bar_x = ox + 54.0;
-        let bar_w = iw - 114.0;
-        let bar_h = 12.0;
-        fill_rounded_rect(pm, bar_x, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5, pal.track);
+        let bar_x = ox + 37.0;
+        let bar_w = iw - 86.0;
+        let bar_h = 8.0;
+        fill_rounded_rect(
+            pm,
+            (bar_x * s).round(),
+            ((cy - bar_h * 0.5) * s).round(),
+            (bar_w * s).round(),
+            (bar_h * s).round(),
+            bar_h * 0.5 * s,
+            pal.track,
+        );
         if vol > 0.01 {
             fill_rounded_rect(
                 pm,
-                bar_x,
-                cy - bar_h * 0.5,
-                (bar_w * vol).max(bar_h),
-                bar_h,
-                bar_h * 0.5,
+                (bar_x * s).round(),
+                ((cy - bar_h * 0.5) * s).round(),
+                ((bar_w * vol).max(bar_h) * s).round(),
+                (bar_h * s).round(),
+                bar_h * 0.5 * s,
                 pal.primary,
             );
         }
 
         let txt = if state.muted {
-            "Без звука".to_string()
+            "Без".to_string()
         } else {
             format!("{}%", (vol * 100.0).round() as i32)
         };
-        self.draw_text_centered(pm, &txt, ox + iw - 32.0, cy - 6.0, 11.5, true, pal.text);
+        self.draw_text_centered(
+            pm,
+            &txt,
+            (ox + iw - 26.0) * s,
+            (cy - 5.2) * s,
+            10.2 * s,
+            true,
+            pal.text,
+        );
 
         state.hit_zones.push(HitZone {
             rect: RectF::new(ox, oy, iw, ih),
@@ -267,529 +412,493 @@ impl Renderer {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         ox: f32,
         oy: f32,
         iw: f32,
         ih: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        // Header bar: 5 tabs + "Тон" button on the top-right
-        let hy = oy + 14.0;
-        let mut tx = ox + 16.0;
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+
+        // Header bar: 5 tabs with smooth sliding pill + "Тон" button on the top-right
+        let hy = oy + 10.0;
+
+        // Draw inactive tab pills background
         for tab in Tab::ALL {
-            let tw = 66.0;
-            let th = 28.0;
-            let active = state.tab == tab;
+            let tx = ox + tab.target_offset_x();
             fill_rounded_rect(
                 pm,
-                tx,
-                hy,
-                tw,
-                th,
-                14.0,
-                if active { pal.primary } else { pal.surface },
+                (tx * s).round(),
+                (hy * s).round(),
+                (TAB_W * s).round(),
+                (TAB_H * s).round(),
+                TAB_H * 0.5 * s,
+                a(pal.surface),
             );
+            state.hit_zones.push(HitZone {
+                rect: RectF::new(tx, hy, TAB_W, TAB_H),
+                action: Action::SelectTab(tab),
+            });
+        }
+
+        // Smooth sliding active pill indicator
+        let slide_x = ox + state.tab_x_spring.value;
+        fill_rounded_rect(
+            pm,
+            (slide_x * s).round(),
+            (hy * s).round(),
+            (TAB_W * s).round(),
+            (TAB_H * s).round(),
+            TAB_H * 0.5 * s,
+            a(pal.primary),
+        );
+
+        // Tab labels drawn on top of sliding pill
+        for tab in Tab::ALL {
+            let tx = ox + tab.target_offset_x();
+            let active = state.tab == tab;
             self.draw_text_centered(
                 pm,
                 tab.label_ru(),
-                tx + tw * 0.5,
-                hy + 7.5,
-                11.8,
+                (tx + TAB_W * 0.5) * s,
+                (hy + 5.8) * s,
+                10.4 * s,
                 active,
-                if active { pal.on_primary } else { pal.text_muted },
+                a(if active { pal.on_primary } else { pal.text_muted }),
             );
-            state.hit_zones.push(HitZone {
-                rect: RectF::new(tx, hy, tw, th),
-                action: Action::SelectTab(tab),
-            });
-            tx += tw + 6.0;
         }
 
-        // Right-aligned "Тон" pill button
-        let tone_w = 68.0;
-        let tone_x = ox + iw - tone_w - 16.0;
+        // Right-aligned "Тон" button
+        let tone_w = 58.0;
+        let tone_x = ox + iw - tone_w - 14.0;
         fill_rounded_rect(
             pm,
-            tone_x,
-            hy,
-            tone_w,
-            28.0,
-            14.0,
-            if state.tone_menu_open {
+            (tone_x * s).round(),
+            (hy * s).round(),
+            (tone_w * s).round(),
+            (TAB_H * s).round(),
+            TAB_H * 0.5 * s,
+            a(if state.tone_menu_open {
                 pal.surface_active
             } else {
                 pal.surface_alt
-            },
+            }),
         );
-        fill_circle(pm, tone_x + 15.0, hy + 14.0, 5.5, state.tone.dot_color());
-        self.draw_text(pm, "Тон", tone_x + 26.0, hy + 7.5, 11.8, true, pal.text, 40.0);
+        fill_circle(pm, (tone_x + 12.0) * s, (hy + TAB_H * 0.5) * s, 4.5 * s, a(state.tone.dot_color()));
+        self.draw_text(
+            pm,
+            "Тон",
+            (tone_x + 21.0) * s,
+            (hy + 5.8) * s,
+            10.4 * s,
+            true,
+            a(pal.text),
+            34.0 * s,
+        );
         state.hit_zones.push(HitZone {
-            rect: RectF::new(tone_x, hy, tone_w, 28.0),
+            rect: RectF::new(tone_x, hy, tone_w, TAB_H),
             action: Action::ToggleToneMenu,
         });
 
-        // Subtle footer FPS chip (shows 60 FPS or 15 FPS adaptive indicator)
+        // Content area (fits neatly inside 480x210!)
+        let cx = ox + 14.0;
+        let cy = oy + 41.0;
+        let cw = iw - 28.0;
+        let ch = ih - 62.0; // ~148 px logical height
+
+        match state.tab {
+            Tab::Player => self.draw_tab_player(pm, cx, cy, cw, ch, s, alpha, state, pal),
+            Tab::Controls => self.draw_tab_controls(pm, cx, cy, cw, ch, s, alpha, state, pal),
+            Tab::Stats => self.draw_tab_stats(pm, cx, cy, cw, ch, s, alpha, state, pal),
+            Tab::Shelf => self.draw_tab_shelf(pm, cx, cy, cw, ch, s, alpha, state, pal),
+            Tab::Timer => self.draw_tab_timer(pm, cx, cy, cw, ch, s, alpha, state, pal),
+        }
+
+        // Minimal footer
+        self.draw_text(
+            pm,
+            "ПКМ: меню · Esc: свернуть",
+            (ox + 16.0) * s,
+            (oy + ih - 16.5) * s,
+            8.6 * s,
+            false,
+            a(pal.text_muted),
+            180.0 * s,
+        );
         let fps_label = if state.target_fps <= 15 {
             format!("15 FPS · {}", state.low_fps_reason)
         } else {
             "60 FPS".to_string()
         };
-        let fps_w = if state.target_fps <= 15 { 142.0 } else { 52.0 };
-        fill_rounded_rect(pm, ox + iw - fps_w - 16.0, oy + ih - 24.0, fps_w, 16.0, 8.0, pal.surface);
+        let fps_w = if state.target_fps <= 15 { 132.0 } else { 44.0 };
+        fill_rounded_rect(
+            pm,
+            ((ox + iw - fps_w - 14.0) * s).round(),
+            ((oy + ih - 18.0) * s).round(),
+            (fps_w * s).round(),
+            (13.0 * s).round(),
+            6.5 * s,
+            a(pal.surface),
+        );
         self.draw_text_centered(
             pm,
             &fps_label,
-            ox + iw - fps_w * 0.5 - 16.0,
-            oy + ih - 20.5,
-            9.5,
+            (ox + iw - fps_w * 0.5 - 14.0) * s,
+            (oy + ih - 15.8) * s,
+            8.2 * s,
             true,
-            if state.target_fps <= 15 {
+            a(if state.target_fps <= 15 {
                 pal.primary
             } else {
                 pal.text_muted
-            },
+            }),
         );
 
-        // Content area
-        let cx = ox + 16.0;
-        let cy = oy + 52.0;
-        let cw = iw - 32.0;
-        let ch = ih - 80.0;
-
-        match state.tab {
-            Tab::Player => self.draw_tab_player(pm, cx, cy, cw, ch, state, pal),
-            Tab::Controls => self.draw_tab_controls(pm, cx, cy, cw, ch, state, pal),
-            Tab::Stats => self.draw_tab_stats(pm, cx, cy, cw, ch, state, pal),
-            Tab::Shelf => self.draw_tab_shelf(pm, cx, cy, cw, ch, state, pal),
-            Tab::Timer => self.draw_tab_timer(pm, cx, cy, cw, ch, state, pal),
-        }
-
-        // Collapse hint on bottom-left
-        self.draw_text(
-            pm,
-            "ПКМ: меню · Esc: свернуть",
-            ox + 18.0,
-            oy + ih - 21.0,
-            9.8,
-            false,
-            pal.text_muted,
-            200.0,
-        );
-
-        // Overlay "Тон" floating menu (matches reference video 00:12-00:13)
+        // Overlay "Тон" floating menu
         if state.tone_menu_open {
-            self.draw_tone_menu(pm, ox + iw - 178.0, hy + 34.0, state, pal);
+            self.draw_tone_menu(pm, ox + iw - 164.0, hy + 28.0, s, state, pal);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tone_menu(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
+        s: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        let w = 162.0;
-        let h = 186.0;
-        fill_rounded_rect(pm, x, y + 3.0, w, h, 20.0, Color::rgba(0, 0, 0, 95));
-        fill_rounded_rect(pm, x, y, w, h, 20.0, pal.menu_bg);
-        stroke_rounded_rect(pm, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 19.25, 1.5, pal.bg_border);
+        let w = 150.0;
+        let h = 158.0;
+        fill_rounded_rect(pm, (x * s).round(), ((y + 2.0) * s).round(), (w * s).round(), (h * s).round(), 16.0 * s, Color::rgba(0, 0, 0, 95));
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 16.0 * s, pal.menu_bg);
+        stroke_rounded_rect(pm, (x * s).round() + 0.6, (y * s).round() + 0.6, (w * s).round() - 1.2, (h * s).round() - 1.2, 15.4 * s, (1.2 * s).max(1.0), pal.bg_border);
 
-        let mut ry = y + 10.0;
+        let mut ry = y + 8.0;
         for tone in Tone::ALL {
             let selected = state.tone == tone;
             if selected {
-                fill_rounded_rect(pm, x + 8.0, ry, w - 16.0, 24.0, 12.0, pal.surface_alt);
+                fill_rounded_rect(pm, ((x + 7.0) * s).round(), (ry * s).round(), ((w - 14.0) * s).round(), (21.0 * s).round(), 10.5 * s, pal.surface_alt);
             }
-            fill_circle(pm, x + 22.0, ry + 12.0, 6.0, tone.dot_color());
+            fill_circle(pm, (x + 19.0) * s, (ry + 10.5) * s, 5.0 * s, tone.dot_color());
             if selected {
-                fill_circle(pm, x + 22.0, ry + 12.0, 2.3, Color::rgb(255, 255, 255));
+                fill_circle(pm, (x + 19.0) * s, (ry + 10.5) * s, 2.0 * s, Color::rgb(255, 255, 255));
             }
-            self.draw_text(
-                pm,
-                tone.name_ru(),
-                x + 36.0,
-                ry + 5.5,
-                12.0,
-                selected,
-                pal.text,
-                115.0,
-            );
+            self.draw_text(pm, tone.name_ru(), (x + 31.0) * s, (ry + 4.5) * s, 10.6 * s, selected, pal.text, 108.0 * s);
             state.hit_zones.push(HitZone {
-                rect: RectF::new(x + 8.0, ry, w - 16.0, 24.0),
+                rect: RectF::new(x + 7.0, ry, w - 14.0, 21.0),
                 action: Action::SetTone(tone),
             });
-            ry += 26.0;
+            ry += 22.0;
         }
 
-        // Light / Dark pill toggle at bottom of menu
-        let ty = y + h - 38.0;
-        let hw = (w - 22.0) * 0.5;
-        fill_rounded_rect(pm, x + 8.0, ty, w - 16.0, 28.0, 14.0, pal.surface);
-        // Light
+        // Light / Dark toggle pill
+        let ty = y + h - 32.0;
+        let hw = (w - 20.0) * 0.5;
+        fill_rounded_rect(pm, ((x + 7.0) * s).round(), (ty * s).round(), ((w - 14.0) * s).round(), (24.0 * s).round(), 12.0 * s, pal.surface);
         if !state.dark {
-            fill_rounded_rect(pm, x + 10.0, ty + 2.0, hw, 24.0, 12.0, pal.primary);
+            fill_rounded_rect(pm, ((x + 9.0) * s).round(), ((ty + 2.0) * s).round(), (hw * s).round(), (20.0 * s).round(), 10.0 * s, pal.primary);
         }
         self.draw_text_centered(
             pm,
             "Светлая",
-            x + 10.0 + hw * 0.5,
-            ty + 7.5,
-            10.5,
+            (x + 9.0 + hw * 0.5) * s,
+            (ty + 6.0) * s,
+            9.5 * s,
             !state.dark,
             if !state.dark { pal.on_primary } else { pal.text_muted },
         );
         state.hit_zones.push(HitZone {
-            rect: RectF::new(x + 10.0, ty + 2.0, hw, 24.0),
+            rect: RectF::new(x + 9.0, ty + 2.0, hw, 20.0),
             action: Action::SetDark(false),
         });
-        // Dark
-        let dx = x + 12.0 + hw;
+
+        let dx = x + 11.0 + hw;
         if state.dark {
-            fill_rounded_rect(pm, dx, ty + 2.0, hw, 24.0, 12.0, pal.primary);
+            fill_rounded_rect(pm, (dx * s).round(), ((ty + 2.0) * s).round(), (hw * s).round(), (20.0 * s).round(), 10.0 * s, pal.primary);
         }
         self.draw_text_centered(
             pm,
             "Тёмная",
-            dx + hw * 0.5,
-            ty + 7.5,
-            10.5,
+            (dx + hw * 0.5) * s,
+            (ty + 6.0) * s,
+            9.5 * s,
             state.dark,
             if state.dark { pal.on_primary } else { pal.text_muted },
         );
         state.hit_zones.push(HitZone {
-            rect: RectF::new(dx, ty + 2.0, hw, 24.0),
+            rect: RectF::new(dx, ty + 2.0, hw, 20.0),
             action: Action::SetDark(true),
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_player(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        fill_rounded_rect(pm, x, y, w, h, 24.0, pal.surface);
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 20.0 * s, a(pal.surface));
 
-        // Rotating scalloped cookie album badge
-        let badge_cx = x + 58.0;
-        let badge_cy = y + 66.0;
-        let rot = if state.media_playing {
-            state.anim_time * 0.65
-        } else {
-            0.0
-        };
-        draw_scallop(pm, badge_cx, badge_cy, 38.0, 0.14, 10, rot, pal.primary);
-        draw_scallop(pm, badge_cx, badge_cy, 22.0, 0.12, 8, -rot * 1.1, pal.primary_soft);
-        draw_icon_note(pm, badge_cx, badge_cy, 10.0, pal.on_primary);
+        let badge_cx = x + 50.0;
+        let badge_cy = y + 58.0;
+        let rot = if state.media_playing { state.anim_time * 0.65 } else { 0.0 };
+        draw_scallop(pm, badge_cx * s, badge_cy * s, 32.0 * s, 0.14, 10, rot, a(pal.primary));
+        draw_scallop(pm, badge_cx * s, badge_cy * s, 18.0 * s, 0.12, 8, -rot * 1.1, a(pal.primary_soft));
+        draw_icon_note(pm, badge_cx * s, badge_cy * s, 8.5 * s, a(pal.on_primary));
 
-        // Track title & artist
-        let tx = x + 112.0;
+        let tx = x + 96.0;
         self.draw_text(
             pm,
             &truncate_chars(&state.media_title, 28),
-            tx,
-            y + 30.0,
-            16.5,
+            tx * s,
+            (y + 20.0) * s,
+            14.5 * s,
             true,
-            pal.text,
-            w - 132.0,
+            a(pal.text),
+            (w - 114.0) * s,
         );
         self.draw_text(
             pm,
             &truncate_chars(&state.media_artist, 34),
-            tx,
-            y + 54.0,
-            12.5,
+            tx * s,
+            (y + 42.0) * s,
+            11.0 * s,
             false,
-            pal.text_muted,
-            w - 132.0,
+            a(pal.text_muted),
+            (w - 114.0) * s,
         );
 
-        // Wavy sinusoidal progress bar (M3 Expressive signature!)
-        let wx = tx;
-        let ww = w - 134.0;
-        let wy = y + 92.0;
+        // Wavy sinusoidal progress bar
         draw_wavy_progress(
             pm,
-            wx,
-            wy,
-            ww,
+            tx * s,
+            (y + 74.0) * s,
+            (w - 114.0) * s,
             state.media_progress,
             if state.media_playing { state.wave_phase } else { 0.0 },
-            if state.media_playing { 4.2 } else { 1.4 },
-            pal.primary,
-            pal.track,
+            (if state.media_playing { 3.4 } else { 1.1 }) * s,
+            s,
+            a(pal.primary),
+            a(pal.track),
         );
 
-        // Transport buttons: Prev / Play-Pause (Expressive rotated rounded square) / Next
-        let by = y + h - 42.0;
-        let bcx = x + w * 0.5;
-        // Prev
-        fill_rounded_rect(pm, bcx - 98.0, by - 20.0, 56.0, 40.0, 20.0, pal.surface_alt);
-        draw_icon_prev(pm, bcx - 70.0, by, 7.0, pal.text);
+        // Transport buttons
+        let by = y + h - 30.0;
+        let bcx = tx + (w - 114.0) * 0.5;
+        fill_rounded_rect(pm, ((bcx - 84.0) * s).round(), ((by - 15.0) * s).round(), (46.0 * s).round(), (30.0 * s).round(), 15.0 * s, a(pal.surface_alt));
+        draw_icon_prev(pm, (bcx - 61.0) * s, by * s, 5.8 * s, a(pal.text));
         state.hit_zones.push(HitZone {
-            rect: RectF::new(bcx - 98.0, by - 20.0, 56.0, 40.0),
+            rect: RectF::new(bcx - 84.0, by - 15.0, 46.0, 30.0),
             action: Action::MediaPrev,
         });
-        // Play / Pause (rotated Expressive cookie/pill)
-        draw_scallop(pm, bcx, by, 26.0, 0.13, 8, if state.media_playing { state.anim_time * 0.45 } else { 0.0 }, pal.primary);
+
+        draw_scallop(pm, bcx * s, by * s, 21.0 * s, 0.13, 8, if state.media_playing { state.anim_time * 0.45 } else { 0.0 }, a(pal.primary));
         if state.media_playing {
-            draw_icon_pause(pm, bcx, by, 8.0, pal.on_primary);
+            draw_icon_pause(pm, bcx * s, by * s, 6.8 * s, a(pal.on_primary));
         } else {
-            draw_icon_play(pm, bcx + 1.5, by, 8.0, pal.on_primary);
+            draw_icon_play(pm, (bcx + 1.0) * s, by * s, 6.8 * s, a(pal.on_primary));
         }
         state.hit_zones.push(HitZone {
-            rect: RectF::new(bcx - 28.0, by - 26.0, 56.0, 52.0),
+            rect: RectF::new(bcx - 23.0, by - 21.0, 46.0, 42.0),
             action: Action::MediaPlayPause,
         });
-        // Next
-        fill_rounded_rect(pm, bcx + 42.0, by - 20.0, 56.0, 40.0, 20.0, pal.surface_alt);
-        draw_icon_next(pm, bcx + 70.0, by, 7.0, pal.text);
+
+        fill_rounded_rect(pm, ((bcx + 38.0) * s).round(), ((by - 15.0) * s).round(), (46.0 * s).round(), (30.0 * s).round(), 15.0 * s, a(pal.surface_alt));
+        draw_icon_next(pm, (bcx + 61.0) * s, by * s, 5.8 * s, a(pal.text));
         state.hit_zones.push(HitZone {
-            rect: RectF::new(bcx + 42.0, by - 20.0, 56.0, 40.0),
+            rect: RectF::new(bcx + 38.0, by - 15.0, 46.0, 30.0),
             action: Action::MediaNext,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_controls(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         _h: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        let gap = 10.0;
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        let gap = 8.0;
         let tw = (w - gap * 2.0) / 3.0;
-        let th = 68.0;
+        let th = 56.0;
 
-        // Tile 1: Wi-Fi
         self.draw_toggle_tile(
-            pm,
-            x,
-            y,
-            tw,
-            th,
-            "Wi-Fi",
-            if state.wifi_on { "Вкл" } else { "Выкл" },
-            state.wifi_on,
-            pal,
-            |pm, cx, cy, col| draw_icon_wifi(pm, cx, cy, 8.5, col),
+            pm, x, y, tw, th, s, alpha,
+            "Wi-Fi", if state.wifi_on { "Вкл" } else { "Выкл" },
+            state.wifi_on, pal,
+            |pm, cx, cy, col| draw_icon_wifi(pm, cx, cy, 7.2 * s, col),
         );
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(x, y, tw, th),
-            action: Action::ToggleWifi,
-        });
+        state.hit_zones.push(HitZone { rect: RectF::new(x, y, tw, th), action: Action::ToggleWifi });
 
-        // Tile 2: Bluetooth
         let bx = x + tw + gap;
         self.draw_toggle_tile(
-            pm,
-            bx,
-            y,
-            tw,
-            th,
-            "Bluetooth",
-            if state.bt_on { "Вкл" } else { "Выкл" },
-            state.bt_on,
-            pal,
-            |pm, cx, cy, col| draw_icon_bt(pm, cx, cy, 8.0, col),
+            pm, bx, y, tw, th, s, alpha,
+            "Bluetooth", if state.bt_on { "Вкл" } else { "Выкл" },
+            state.bt_on, pal,
+            |pm, cx, cy, col| draw_icon_bt(pm, cx, cy, 6.8 * s, col),
         );
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(bx, y, tw, th),
-            action: Action::ToggleBluetooth,
-        });
+        state.hit_zones.push(HitZone { rect: RectF::new(bx, y, tw, th), action: Action::ToggleBluetooth });
 
-        // Tile 3: Mute All (1 button!)
         let mx = bx + tw + gap;
         self.draw_toggle_tile(
-            pm,
-            mx,
-            y,
-            tw,
-            th,
-            "Замутить всё",
-            if state.muted { "Заглушено" } else { "Звук вкл" },
-            state.muted,
-            pal,
-            |pm, cx, cy, col| draw_icon_speaker(pm, cx, cy, 8.0, col, state.muted),
+            pm, mx, y, tw, th, s, alpha,
+            "Замутить всё", if state.muted { "Заглушено" } else { "Звук вкл" },
+            state.muted, pal,
+            |pm, cx, cy, col| draw_icon_speaker(pm, cx, cy, 6.8 * s, col, state.muted),
         );
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(mx, y, tw, th),
-            action: Action::ToggleMuteAll,
-        });
+        state.hit_zones.push(HitZone { rect: RectF::new(mx, y, tw, th), action: Action::ToggleMuteAll });
 
-        // Thick Expressive Slider 1: Volume
-        let sy1 = y + th + 16.0;
-        let vol_rect = RectF::new(x, sy1, w, 46.0);
+        // Slider 1: Volume
+        let sy1 = y + th + 12.0;
+        let vol_rect = RectF::new(x, sy1, w, 36.0);
         self.draw_expressive_slider(
-            pm,
-            &vol_rect,
-            "Громкость",
-            if state.muted { 0.0 } else { state.volume },
-            pal,
-            |pm, cx, cy, col| draw_icon_speaker(pm, cx, cy, 7.5, col, state.muted),
+            pm, &vol_rect, s, alpha, "Громкость",
+            if state.muted { 0.0 } else { state.volume }, pal,
+            |pm, cx, cy, col| draw_icon_speaker(pm, cx, cy, 6.2 * s, col, state.muted),
         );
-        state.vol_slider_rect = Some(vol_rect.clone());
-        state.hit_zones.push(HitZone {
-            rect: vol_rect,
-            action: Action::SliderVolume,
-        });
+        state.vol_slider_rect = Some(vol_rect);
+        state.hit_zones.push(HitZone { rect: vol_rect, action: Action::SliderVolume });
 
-        // Thick Expressive Slider 2: Brightness
-        let sy2 = sy1 + 56.0;
-        let bri_rect = RectF::new(x, sy2, w, 46.0);
+        // Slider 2: Brightness
+        let sy2 = sy1 + 44.0;
+        let bri_rect = RectF::new(x, sy2, w, 36.0);
         self.draw_expressive_slider(
-            pm,
-            &bri_rect,
-            "Яркость",
-            state.brightness,
-            pal,
-            |pm, cx, cy, col| draw_icon_sun(pm, cx, cy, 7.5, col),
+            pm, &bri_rect, s, alpha, "Яркость", state.brightness, pal,
+            |pm, cx, cy, col| draw_icon_sun(pm, cx, cy, 6.2 * s, col),
         );
-        state.bri_slider_rect = Some(bri_rect.clone());
-        state.hit_zones.push(HitZone {
-            rect: bri_rect,
-            action: Action::SliderBrightness,
-        });
+        state.bri_slider_rect = Some(bri_rect);
+        state.hit_zones.push(HitZone { rect: bri_rect, action: Action::SliderBrightness });
+        let _ = a;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_toggle_tile<F: FnOnce(&mut Pixmap, f32, f32, Color)>(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         title: &str,
         sub: &str,
         active: bool,
         pal: &Palette,
         icon: F,
     ) {
-        let bg = if active { pal.primary } else { pal.surface };
-        let fg = if active { pal.on_primary } else { pal.text };
-        let muted = if active {
-            pal.on_primary.with_alpha(200)
-        } else {
-            pal.text_muted
-        };
-        fill_rounded_rect(pm, x, y, w, h, 22.0, bg);
-        icon(pm, x + 26.0, y + h * 0.5, fg);
-        self.draw_text(pm, title, x + 46.0, y + 18.0, 12.2, true, fg, w - 52.0);
-        self.draw_text(pm, sub, x + 46.0, y + 36.0, 10.5, false, muted, w - 52.0);
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        let bg = a(if active { pal.primary } else { pal.surface });
+        let fg = a(if active { pal.on_primary } else { pal.text });
+        let muted = a(if active { pal.on_primary.with_alpha(200) } else { pal.text_muted });
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 18.0 * s, bg);
+        icon(pm, (x + 22.0) * s, (y + h * 0.5) * s, fg);
+        self.draw_text(pm, title, (x + 38.0) * s, (y + 13.0) * s, 11.0 * s, true, fg, (w - 44.0) * s);
+        self.draw_text(pm, sub, (x + 38.0) * s, (y + 30.0) * s, 9.6 * s, false, muted, (w - 44.0) * s);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expressive_slider<F: FnOnce(&mut Pixmap, f32, f32, Color)>(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         rect: &RectF,
+        s: f32,
+        alpha: f32,
         label: &str,
         value: f32,
         pal: &Palette,
         icon: F,
     ) {
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
         let v = value.clamp(0.0, 1.0);
-        fill_rounded_rect(pm, rect.x, rect.y, rect.w, rect.h, 23.0, pal.surface);
-        // Active fill bar (thick rounded pill inside)
-        let pad = 4.0;
+        fill_rounded_rect(
+            pm,
+            (rect.x * s).round(),
+            (rect.y * s).round(),
+            (rect.w * s).round(),
+            (rect.h * s).round(),
+            rect.h * 0.5 * s,
+            a(pal.surface),
+        );
+        let pad = 3.0;
         let inner_w = rect.w - pad * 2.0;
         let inner_h = rect.h - pad * 2.0;
         let fill_w = (inner_w * v).max(inner_h);
         if v > 0.01 {
-            fill_rounded_rect(pm, rect.x + pad, rect.y + pad, fill_w, inner_h, inner_h * 0.5, pal.primary);
+            fill_rounded_rect(
+                pm,
+                ((rect.x + pad) * s).round(),
+                ((rect.y + pad) * s).round(),
+                (fill_w * s).round(),
+                (inner_h * s).round(),
+                inner_h * 0.5 * s,
+                a(pal.primary),
+            );
         }
-        let icon_col = if v > 0.14 { pal.on_primary } else { pal.text };
-        icon(pm, rect.x + 26.0, rect.y + rect.h * 0.5, icon_col);
+        let icon_col = a(if v > 0.14 { pal.on_primary } else { pal.text });
+        icon(pm, (rect.x + 21.0) * s, (rect.y + rect.h * 0.5) * s, icon_col);
 
-        let text_col = if v > 0.35 { pal.on_primary } else { pal.text };
-        self.draw_text(pm, label, rect.x + 48.0, rect.y + 15.5, 13.0, true, text_col, 140.0);
+        let text_col = a(if v > 0.35 { pal.on_primary } else { pal.text });
+        self.draw_text(pm, label, (rect.x + 39.0) * s, (rect.y + 11.5) * s, 11.2 * s, true, text_col, 140.0 * s);
 
         let pct = format!("{}%", (v * 100.0).round() as i32);
-        let pct_col = if v > 0.90 { pal.on_primary } else { pal.text };
-        self.draw_text_centered(pm, &pct, rect.x + rect.w - 30.0, rect.y + 16.0, 12.0, true, pct_col);
+        let pct_col = a(if v > 0.90 { pal.on_primary } else { pal.text });
+        self.draw_text_centered(pm, &pct, (rect.x + rect.w - 26.0) * s, (rect.y + 12.0) * s, 10.6 * s, true, pct_col);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_stats(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        let gap = 10.0;
+        let gap = 8.0;
         let cw = (w - gap) * 0.5;
         let ch = (h - gap) * 0.5;
 
-        // CPU
-        self.draw_spark_card(
-            pm,
-            x,
-            y,
-            cw,
-            ch,
-            "CPU",
-            &format!("{:.0}%", state.metrics.cpu_pct),
-            &state.metrics.cpu_hist.values.iter().copied().collect::<Vec<_>>(),
-            100.0,
-            pal.primary,
-            pal,
-        );
+        let cpu_data: Vec<f32> = state.metrics.cpu_hist.values.iter().copied().collect();
+        let gpu_data: Vec<f32> = state.metrics.gpu_hist.values.iter().copied().collect();
+        let net_data: Vec<f32> = state.metrics.net_hist.values.iter().copied().collect();
+        let bat_data: Vec<f32> = state.metrics.bat_hist.values.iter().copied().collect();
 
-        // GPU
-        self.draw_spark_card(
-            pm,
-            x + cw + gap,
-            y,
-            cw,
-            ch,
-            "GPU",
-            &format!("{:.0}%", state.metrics.gpu_pct),
-            &state.metrics.gpu_hist.values.iter().copied().collect::<Vec<_>>(),
-            100.0,
-            pal.primary_soft,
-            pal,
-        );
-
-        // Network RX / TX
-        let net_txt = format!(
-            "↓{:.0} ↑{:.0} КБ/с",
-            state.metrics.net_rx_kbps, state.metrics.net_tx_kbps
-        );
-        self.draw_spark_card(
-            pm,
-            x,
-            y + ch + gap,
-            cw,
-            ch,
-            "Сеть",
-            &net_txt,
-            &state.metrics.net_hist.values.iter().copied().collect::<Vec<_>>(),
-            state.metrics.net_peak_kbps.max(64.0),
-            Color::rgb(0x3B, 0x82, 0xF6),
-            pal,
-        );
-
-        // Battery
-        let bat_txt = if state.metrics.has_battery {
+        let cpu_val = format!("{:.0}%", state.metrics.cpu_pct);
+        let gpu_val = format!("{:.0}%", state.metrics.gpu_pct);
+        let net_val = format!("↓{:.0} ↑{:.0} КБ/с", state.metrics.net_rx_kbps, state.metrics.net_tx_kbps);
+        let bat_val = if state.metrics.has_battery {
             if state.metrics.battery_charging {
-                format!("{}% · зарядка", state.metrics.battery_pct)
+                format!("{}% · заряд", state.metrics.battery_pct)
             } else {
                 format!("{}%", state.metrics.battery_pct)
             }
@@ -801,29 +910,23 @@ impl Renderer {
         } else {
             pal.primary
         };
-        self.draw_spark_card(
-            pm,
-            x + cw + gap,
-            y + ch + gap,
-            cw,
-            ch,
-            "Батарея",
-            &bat_txt,
-            &state.metrics.bat_hist.values.iter().copied().collect::<Vec<_>>(),
-            100.0,
-            bat_col,
-            pal,
-        );
+
+        self.draw_spark_card(pm, x, y, cw, ch, s, alpha, "CPU", &cpu_val, &cpu_data, 100.0, pal.primary, pal);
+        self.draw_spark_card(pm, x + cw + gap, y, cw, ch, s, alpha, "GPU", &gpu_val, &gpu_data, 100.0, pal.primary_soft, pal);
+        self.draw_spark_card(pm, x, y + ch + gap, cw, ch, s, alpha, "Сеть", &net_val, &net_data, state.metrics.net_peak_kbps.max(64.0), Color::rgb(0x3B, 0x82, 0xF6), pal);
+        self.draw_spark_card(pm, x + cw + gap, y + ch + gap, cw, ch, s, alpha, "Батарея", &bat_val, &bat_data, 100.0, bat_col, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_spark_card(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         title: &str,
         value: &str,
         data: &[f32],
@@ -831,53 +934,56 @@ impl Renderer {
         line_col: Color,
         pal: &Palette,
     ) {
-        fill_rounded_rect(pm, x, y, w, h, 20.0, pal.surface);
-        self.draw_text(pm, title, x + 14.0, y + 10.0, 11.5, true, pal.text_muted, 80.0);
-        self.draw_text(pm, value, x + 14.0, y + 26.0, 13.0, true, pal.text, w - 24.0);
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
+        self.draw_text(pm, title, (x + 12.0) * s, (y + 6.0) * s, 9.8 * s, true, a(pal.text_muted), 65.0 * s);
+        self.draw_text(pm, value, (x + 68.0) * s, (y + 6.0) * s, 10.2 * s, true, a(pal.text), (w - 78.0) * s);
 
-        let gx = x + 12.0;
-        let gy = y + 48.0;
-        let gw = w - 24.0;
-        let gh = h - 58.0;
-        if gw < 10.0 || gh < 10.0 || data.len() < 2 {
+        let gx = x + 10.0;
+        let gy = y + 26.0;
+        let gw = w - 20.0;
+        let gh = h - 34.0;
+        if gw < 10.0 || gh < 8.0 || data.len() < 2 {
             return;
         }
+        fill_rounded_rect(pm, (gx * s).round(), (gy * s).round(), (gw * s).round(), (gh * s).round(), 6.0 * s, a(pal.bg.with_alpha(120)));
 
-        // Subtle chart frame
-        fill_rounded_rect(pm, gx, gy, gw, gh, 8.0, pal.bg.with_alpha(120));
-
-        let step = gw / (data.len() - 1) as f32;
+        let denom = max_val.max(1.0);
+        let step = (gw * s) / (data.len() - 1) as f32;
         let mut pb_line = PathBuilder::new();
         let mut pb_fill = PathBuilder::new();
+        let gys = gy * s;
+        let ghs = gh * s;
+        let gxs = gx * s;
 
         for (i, &val) in data.iter().enumerate() {
-            let norm = (val / max_val).clamp(0.0, 1.0);
-            let px = gx + i as f32 * step;
-            let py = gy + gh - norm * (gh - 4.0) - 2.0;
+            let norm = (val / denom).clamp(0.0, 1.0);
+            let px = gxs + i as f32 * step;
+            let py = gys + ghs - norm * (ghs - 3.0 * s) - 1.5 * s;
             if i == 0 {
                 pb_line.move_to(px, py);
-                pb_fill.move_to(px, gy + gh);
+                pb_fill.move_to(px, gys + ghs);
                 pb_fill.line_to(px, py);
             } else {
                 pb_line.line_to(px, py);
                 pb_fill.line_to(px, py);
             }
         }
-        pb_fill.line_to(gx + gw, gy + gh);
+        pb_fill.line_to(gxs + gw * s, gys + ghs);
         pb_fill.close();
 
         if let Some(p) = pb_fill.finish() {
             let mut paint = Paint::default();
-            paint.set_color(line_col.with_alpha(52).to_skia());
+            paint.set_color(a(line_col.with_alpha(52)).to_skia());
             paint.anti_alias = true;
             pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
         if let Some(p) = pb_line.finish() {
             let mut paint = Paint::default();
-            paint.set_color(line_col.to_skia());
+            paint.set_color(a(line_col).to_skia());
             paint.anti_alias = true;
             let stroke = Stroke {
-                width: 2.0,
+                width: (1.6 * s).max(1.2),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Default::default()
@@ -886,249 +992,231 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_shelf(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        let gap = 10.0;
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        let gap = 8.0;
         let hw = (w - gap) * 0.5;
 
         // Left: Drag-and-Drop Shelf
-        fill_rounded_rect(pm, x, y, hw, h, 20.0, pal.surface);
-        self.draw_text(pm, "Полка (Drag & Drop)", x + 12.0, y + 10.0, 11.5, true, pal.text, hw - 70.0);
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (hw * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
+        self.draw_text(pm, "Полка (Drag & Drop)", (x + 11.0) * s, (y + 8.0) * s, 10.2 * s, true, a(pal.text), (hw - 62.0) * s);
         if !state.shelf.is_empty() {
-            fill_rounded_rect(pm, x + hw - 58.0, y + 8.0, 48.0, 18.0, 9.0, pal.surface_alt);
-            self.draw_text_centered(pm, "Очист.", x + hw - 34.0, y + 11.5, 9.5, true, pal.danger);
+            fill_rounded_rect(pm, ((x + hw - 52.0) * s).round(), ((y + 6.0) * s).round(), (44.0 * s).round(), (16.0 * s).round(), 8.0 * s, a(pal.surface_alt));
+            self.draw_text_centered(pm, "Очист.", (x + hw - 30.0) * s, (y + 8.8) * s, 8.6 * s, true, a(pal.danger));
             state.hit_zones.push(HitZone {
-                rect: RectF::new(x + hw - 58.0, y + 8.0, 48.0, 18.0),
+                rect: RectF::new(x + hw - 52.0, y + 6.0, 44.0, 16.0),
                 action: Action::ClearShelf,
             });
         }
 
         if state.shelf.is_empty() {
-            stroke_rounded_rect(pm, x + 12.0, y + 34.0, hw - 24.0, h - 46.0, 14.0, 1.5, pal.bg_border);
-            draw_icon_file(pm, x + hw * 0.5, y + h * 0.5 - 6.0, 12.0, pal.primary_soft);
-            self.draw_text_centered(pm, "Перетащите файлы сюда", x + hw * 0.5, y + h * 0.5 + 16.0, 10.8, false, pal.text_muted);
+            stroke_rounded_rect(pm, ((x + 10.0) * s).round(), ((y + 28.0) * s).round(), ((hw - 20.0) * s).round(), ((h - 38.0) * s).round(), 12.0 * s, (1.2 * s).max(1.0), a(pal.bg_border));
+            draw_icon_file(pm, (x + hw * 0.5) * s, (y + h * 0.5 - 3.0) * s, 10.0 * s, a(pal.primary_soft));
+            self.draw_text_centered(pm, "Перетащите файлы сюда", (x + hw * 0.5) * s, (y + h * 0.5 + 16.0) * s, 9.6 * s, false, a(pal.text_muted));
         } else {
-            let mut ry = y + 32.0;
-            for (i, item) in state.shelf.iter().take(5).enumerate() {
-                fill_rounded_rect(pm, x + 10.0, ry, hw - 20.0, 26.0, 11.0, pal.surface_alt);
-                self.draw_text(
-                    pm,
-                    &truncate_chars(&item.display_name, 20),
-                    x + 20.0,
-                    ry + 7.0,
-                    11.0,
-                    false,
-                    pal.text,
-                    hw - 66.0,
-                );
+            let mut ry = y + 27.0;
+            let items: Vec<String> = state.shelf.iter().take(4).map(|it| it.display_name.clone()).collect();
+            for (i, name) in items.iter().enumerate() {
+                fill_rounded_rect(pm, ((x + 9.0) * s).round(), (ry * s).round(), ((hw - 18.0) * s).round(), (23.0 * s).round(), 10.0 * s, a(pal.surface_alt));
+                self.draw_text(pm, &truncate_chars(name, 20), (x + 16.0) * s, (ry + 5.5) * s, 9.8 * s, false, a(pal.text), (hw - 56.0) * s);
                 state.hit_zones.push(HitZone {
-                    rect: RectF::new(x + 10.0, ry, hw - 48.0, 26.0),
+                    rect: RectF::new(x + 9.0, ry, hw - 44.0, 23.0),
                     action: Action::OpenShelfItem(i),
                 });
-                // Remove X button
-                draw_icon_close(pm, x + hw - 22.0, ry + 13.0, 4.5, pal.danger);
+                draw_icon_close(pm, (x + hw - 20.0) * s, (ry + 11.5) * s, 3.8 * s, a(pal.danger));
                 state.hit_zones.push(HitZone {
-                    rect: RectF::new(x + hw - 36.0, ry, 26.0, 26.0),
+                    rect: RectF::new(x + hw - 32.0, ry, 24.0, 23.0),
                     action: Action::RemoveShelfItem(i),
                 });
-                ry += 30.0;
+                ry += 27.0;
             }
         }
 
         // Right: Clipboard History
         let rx = x + hw + gap;
-        fill_rounded_rect(pm, rx, y, hw, h, 20.0, pal.surface);
-        self.draw_text(pm, "Буфер обмена", rx + 12.0, y + 10.0, 11.5, true, pal.text, hw - 70.0);
+        fill_rounded_rect(pm, (rx * s).round(), (y * s).round(), (hw * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
+        self.draw_text(pm, "Буфер обмена", (rx + 11.0) * s, (y + 8.0) * s, 10.2 * s, true, a(pal.text), (hw - 62.0) * s);
         if !state.clipboard_history.is_empty() {
-            fill_rounded_rect(pm, rx + hw - 58.0, y + 8.0, 48.0, 18.0, 9.0, pal.surface_alt);
-            self.draw_text_centered(pm, "Очист.", rx + hw - 34.0, y + 11.5, 9.5, true, pal.danger);
+            fill_rounded_rect(pm, ((rx + hw - 52.0) * s).round(), ((y + 6.0) * s).round(), (44.0 * s).round(), (16.0 * s).round(), 8.0 * s, a(pal.surface_alt));
+            self.draw_text_centered(pm, "Очист.", (rx + hw - 30.0) * s, (y + 8.8) * s, 8.6 * s, true, a(pal.danger));
             state.hit_zones.push(HitZone {
-                rect: RectF::new(rx + hw - 58.0, y + 8.0, 48.0, 18.0),
+                rect: RectF::new(rx + hw - 52.0, y + 6.0, 44.0, 16.0),
                 action: Action::ClearClipboardHistory,
             });
         }
 
         if state.clipboard_history.is_empty() {
-            self.draw_text_centered(pm, "История пуста", rx + hw * 0.5, y + h * 0.5 - 4.0, 11.5, false, pal.text_muted);
+            self.draw_text_centered(pm, "История пуста", (rx + hw * 0.5) * s, (y + h * 0.5 - 3.0) * s, 10.2 * s, false, a(pal.text_muted));
         } else {
-            let mut ry = y + 32.0;
-            for (i, clip) in state.clipboard_history.iter().take(5).enumerate() {
-                fill_rounded_rect(pm, rx + 10.0, ry, hw - 20.0, 26.0, 11.0, pal.surface_alt);
-                let single_line = clip.replace(['\r', '\n'], " ");
-                self.draw_text(
-                    pm,
-                    &truncate_chars(&single_line, 24),
-                    rx + 18.0,
-                    ry + 7.0,
-                    10.8,
-                    false,
-                    pal.text,
-                    hw - 36.0,
-                );
+            let mut ry = y + 27.0;
+            let clips: Vec<String> = state.clipboard_history.iter().take(4).cloned().collect();
+            for (i, clip) in clips.iter().enumerate() {
+                fill_rounded_rect(pm, ((rx + 9.0) * s).round(), (ry * s).round(), ((hw - 18.0) * s).round(), (23.0 * s).round(), 10.0 * s, a(pal.surface_alt));
+                let single = clip.replace(['\r', '\n'], " ");
+                self.draw_text(pm, &truncate_chars(&single, 24), (rx + 16.0) * s, (ry + 5.5) * s, 9.6 * s, false, a(pal.text), (hw - 32.0) * s);
                 state.hit_zones.push(HitZone {
-                    rect: RectF::new(rx + 10.0, ry, hw - 20.0, 26.0),
+                    rect: RectF::new(rx + 9.0, ry, hw - 18.0, 23.0),
                     action: Action::CopyClipItem(i),
                 });
-                ry += 30.0;
+                ry += 27.0;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_timer(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
+        s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
-        let gap = 10.0;
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
+        let gap = 8.0;
         let lw = w * 0.58 - gap * 0.5;
         let rw = w - lw - gap;
 
-        // Left: Countdown Timer with wavy sinusoidal progress bar
-        fill_rounded_rect(pm, x, y, lw, h, 20.0, pal.surface);
-        self.draw_text(pm, "Таймер", x + 14.0, y + 10.0, 12.0, true, pal.text_muted, 90.0);
+        // Left: Countdown Timer
+        fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (lw * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
+        self.draw_text(pm, "Таймер", (x + 12.0) * s, (y + 8.0) * s, 10.0 * s, true, a(pal.text_muted), 70.0 * s);
 
-        let time_col = if state.timer.finished_flash > 0.1 {
-            pal.primary
-        } else {
-            pal.text
-        };
-        self.draw_text(
-            pm,
-            &fmt_mmss(state.timer.remaining_secs),
-            x + 14.0,
-            y + 28.0,
-            26.0,
-            true,
-            time_col,
-            180.0,
-        );
+        let time_col = if state.timer.finished_flash > 0.1 { pal.primary } else { pal.text };
+        self.draw_text(pm, &fmt_mmss(state.timer.remaining_secs), (x + 12.0) * s, (y + 22.0) * s, 21.0 * s, true, a(time_col), 160.0 * s);
 
         draw_wavy_progress(
             pm,
-            x + 14.0,
-            y + 72.0,
-            lw - 28.0,
+            (x + 12.0) * s,
+            (y + 58.0) * s,
+            (lw - 24.0) * s,
             state.timer.progress(),
             if state.timer.running { state.wave_phase } else { 0.0 },
-            if state.timer.running { 4.2 } else { 1.4 },
-            pal.primary,
-            pal.track,
+            (if state.timer.running { 3.2 } else { 1.0 }) * s,
+            s,
+            a(pal.primary),
+            a(pal.track),
         );
 
-        // Preset pills: 1м / 5м / 15м / +1м
         let presets: [(&str, Action); 4] = [
             ("1м", Action::TimerPreset(60)),
             ("5м", Action::TimerPreset(300)),
             ("15м", Action::TimerPreset(900)),
             ("+1м", Action::TimerAddMinute),
         ];
-        let pw = (lw - 28.0 - 18.0) / 4.0;
-        let mut px = x + 14.0;
-        let py = y + 92.0;
+        let pw = (lw - 24.0 - 15.0) / 4.0;
+        let mut px = x + 12.0;
+        let py = y + 76.0;
         for (lbl, act) in presets {
-            fill_rounded_rect(pm, px, py, pw, 28.0, 14.0, pal.surface_alt);
-            self.draw_text_centered(pm, lbl, px + pw * 0.5, py + 8.0, 11.2, true, pal.text);
-            state.hit_zones.push(HitZone {
-                rect: RectF::new(px, py, pw, 28.0),
-                action: act,
-            });
-            px += pw + 6.0;
+            fill_rounded_rect(pm, (px * s).round(), (py * s).round(), (pw * s).round(), (23.0 * s).round(), 11.5 * s, a(pal.surface_alt));
+            self.draw_text_centered(pm, lbl, (px + pw * 0.5) * s, (py + 6.0) * s, 9.8 * s, true, a(pal.text));
+            state.hit_zones.push(HitZone { rect: RectF::new(px, py, pw, 23.0), action: act });
+            px += pw + 5.0;
         }
 
-        // Start/Pause + Reset
-        let by = y + h - 42.0;
-        let bw = (lw - 34.0) * 0.62;
-        fill_rounded_rect(pm, x + 14.0, by, bw, 32.0, 16.0, pal.primary);
+        let by = y + h - 34.0;
+        let bw = (lw - 29.0) * 0.62;
+        fill_rounded_rect(pm, ((x + 12.0) * s).round(), (by * s).round(), (bw * s).round(), (26.0 * s).round(), 13.0 * s, a(pal.primary));
         self.draw_text_centered(
             pm,
             if state.timer.running { "Пауза" } else { "Старт" },
-            x + 14.0 + bw * 0.5,
-            by + 9.5,
-            12.0,
+            (x + 12.0 + bw * 0.5) * s,
+            (by + 7.2) * s,
+            10.6 * s,
             true,
-            pal.on_primary,
+            a(pal.on_primary),
         );
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(x + 14.0, by, bw, 32.0),
-            action: Action::TimerStartPause,
-        });
+        state.hit_zones.push(HitZone { rect: RectF::new(x + 12.0, by, bw, 26.0), action: Action::TimerStartPause });
 
-        let rbx = x + 20.0 + bw;
-        let rbw = lw - 34.0 - bw;
-        fill_rounded_rect(pm, rbx, by, rbw, 32.0, 16.0, pal.surface_alt);
-        self.draw_text_centered(pm, "Сброс", rbx + rbw * 0.5, by + 9.5, 11.5, true, pal.text);
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(rbx, by, rbw, 32.0),
-            action: Action::TimerReset,
-        });
+        let rbx = x + 17.0 + bw;
+        let rbw = lw - 29.0 - bw;
+        fill_rounded_rect(pm, (rbx * s).round(), (by * s).round(), (rbw * s).round(), (26.0 * s).round(), 13.0 * s, a(pal.surface_alt));
+        self.draw_text_centered(pm, "Сброс", (rbx + rbw * 0.5) * s, (by + 7.2) * s, 10.2 * s, true, a(pal.text));
+        state.hit_zones.push(HitZone { rect: RectF::new(rbx, by, rbw, 26.0), action: Action::TimerReset });
 
         // Right: Stopwatch
         let sx = x + lw + gap;
-        fill_rounded_rect(pm, sx, y, rw, h, 20.0, pal.surface);
-        self.draw_text(pm, "Секундомер", sx + 14.0, y + 10.0, 12.0, true, pal.text_muted, 130.0);
+        fill_rounded_rect(pm, (sx * s).round(), (y * s).round(), (rw * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
+        self.draw_text(pm, "Секундомер", (sx + 12.0) * s, (y + 8.0) * s, 10.0 * s, true, a(pal.text_muted), 110.0 * s);
 
         draw_scallop(
             pm,
-            sx + rw * 0.5,
-            y + 72.0,
-            34.0,
+            (sx + rw * 0.5) * s,
+            (y + 62.0) * s,
+            28.0 * s,
             0.12,
             10,
             if state.stopwatch.running { state.anim_time * 0.8 } else { 0.0 },
-            pal.surface_alt,
+            a(pal.surface_alt),
         );
         self.draw_text_centered(
             pm,
             &fmt_stopwatch(state.stopwatch.elapsed_secs),
-            sx + rw * 0.5,
-            y + 62.0,
-            18.5,
+            (sx + rw * 0.5) * s,
+            (y + 53.5) * s,
+            15.5 * s,
             true,
-            pal.text,
+            a(pal.text),
         );
 
-        let sbw = (rw - 34.0) * 0.58;
-        fill_rounded_rect(pm, sx + 14.0, by, sbw, 32.0, 16.0, pal.primary);
+        let sbw = (rw - 29.0) * 0.58;
+        fill_rounded_rect(pm, ((sx + 12.0) * s).round(), (by * s).round(), (sbw * s).round(), (26.0 * s).round(), 13.0 * s, a(pal.primary));
         self.draw_text_centered(
             pm,
             if state.stopwatch.running { "Пауза" } else { "Старт" },
-            sx + 14.0 + sbw * 0.5,
-            by + 9.5,
-            11.5,
+            (sx + 12.0 + sbw * 0.5) * s,
+            (by + 7.2) * s,
+            10.4 * s,
             true,
-            pal.on_primary,
+            a(pal.on_primary),
         );
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(sx + 14.0, by, sbw, 32.0),
-            action: Action::SwStartPause,
-        });
+        state.hit_zones.push(HitZone { rect: RectF::new(sx + 12.0, by, sbw, 26.0), action: Action::SwStartPause });
 
-        let srx = sx + 20.0 + sbw;
-        let srw = rw - 34.0 - sbw;
-        fill_rounded_rect(pm, srx, by, srw, 32.0, 16.0, pal.surface_alt);
-        self.draw_text_centered(pm, "Сброс", srx + srw * 0.5, by + 9.5, 11.2, true, pal.text);
-        state.hit_zones.push(HitZone {
-            rect: RectF::new(srx, by, srw, 32.0),
-            action: Action::SwReset,
-        });
+        let srx = sx + 17.0 + sbw;
+        let srw = rw - 29.0 - sbw;
+        fill_rounded_rect(pm, (srx * s).round(), (by * s).round(), (srw * s).round(), (26.0 * s).round(), 13.0 * s, a(pal.surface_alt));
+        self.draw_text_centered(pm, "Сброс", (srx + srw * 0.5) * s, (by + 7.2) * s, 10.0 * s, true, a(pal.text));
+        state.hit_zones.push(HitZone { rect: RectF::new(srx, by, srw, 26.0), action: Action::SwReset });
+    }
+
+    fn rasterize_cached(&mut self, ch: char, size_px: f32, bold: bool) -> Option<(Metrics, &[u8])> {
+        let size_key = (size_px.max(4.0) * 4.0).round() as u32;
+        let key = (ch, size_key, bold);
+        if !self.glyph_cache.contains_key(&key) {
+            let font = if bold {
+                self.font_bold.as_ref()
+            } else {
+                self.font_reg.as_ref()
+            }?;
+            let (metrics, bitmap) = font.rasterize(ch, size_key as f32 * 0.25);
+            if self.glyph_cache.len() > 2048 {
+                self.glyph_cache.clear();
+            }
+            self.glyph_cache.insert(key, (metrics, bitmap));
+        }
+        self.glyph_cache
+            .get(&key)
+            .map(|(m, b)| (*m, b.as_slice()))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         text: &str,
         x: f32,
@@ -1138,22 +1226,26 @@ impl Renderer {
         color: Color,
         max_w: f32,
     ) {
-        let Some(font) = (if bold { self.font_bold.as_ref() } else { self.font_reg.as_ref() }) else {
+        if color.a == 0 {
             return;
-        };
-        let mut pen_x = x;
-        let baseline = y + size * 0.92;
+        }
+        let mut pen_x = x.round();
+        let start_x = pen_x;
+        let baseline = (y + size * 0.90).round();
         let pm_w = pm.width() as i32;
         let pm_h = pm.height() as i32;
         let data = pm.data_mut();
+        let data_len = data.len();
 
         for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            if pen_x - x + metrics.advance_width > max_w {
+            let Some((metrics, bitmap)) = self.rasterize_cached(ch, size, bold) else {
+                continue;
+            };
+            if pen_x - start_x + metrics.advance_width > max_w {
                 break;
             }
             let gx = pen_x.round() as i32 + metrics.xmin;
-            let gy = baseline.round() as i32 - metrics.height as i32 - metrics.ymin;
+            let gy = baseline as i32 - metrics.height as i32 - metrics.ymin;
 
             for row in 0..metrics.height {
                 let dy = gy + row as i32;
@@ -1165,13 +1257,19 @@ impl Renderer {
                     if dx < 0 || dx >= pm_w {
                         continue;
                     }
-                    let cov = bitmap[row * metrics.width + col] as f32 / 255.0;
+                    let b_idx = row * metrics.width + col;
+                    if b_idx >= bitmap.len() {
+                        continue;
+                    }
+                    let cov = bitmap[b_idx] as f32 / 255.0;
                     if cov <= 0.005 {
                         continue;
                     }
                     let sa = (color.a as f32 / 255.0) * cov;
                     let idx = ((dy * pm_w + dx) * 4) as usize;
-                    blend_premul_pixel(&mut data[idx..idx + 4], color.r, color.g, color.b, sa);
+                    if idx + 4 <= data_len {
+                        blend_premul_pixel(&mut data[idx..idx + 4], color.r, color.g, color.b, sa);
+                    }
                 }
             }
             pen_x += metrics.advance_width;
@@ -1180,7 +1278,7 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_text_centered(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         text: &str,
         cx: f32,
@@ -1189,14 +1287,22 @@ impl Renderer {
         bold: bool,
         color: Color,
     ) {
-        let Some(font) = (if bold { self.font_bold.as_ref() } else { self.font_reg.as_ref() }) else {
-            return;
-        };
-        let total_w: f32 = text
-            .chars()
-            .map(|ch| font.metrics(ch, size).advance_width)
-            .sum();
-        self.draw_text(pm, text, cx - total_w * 0.5, y, size, bold, color, total_w + 16.0);
+        let mut total_w = 0.0f32;
+        for ch in text.chars() {
+            if let Some((metrics, _)) = self.rasterize_cached(ch, size, bold) {
+                total_w += metrics.advance_width;
+            }
+        }
+        self.draw_text(
+            pm,
+            text,
+            (cx - total_w * 0.5).round(),
+            y.round(),
+            size,
+            bold,
+            color,
+            total_w + 16.0,
+        );
     }
 }
 
@@ -1213,6 +1319,9 @@ fn blend_premul_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32) {
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let k = r * 0.552_284_8;
     let mut pb = PathBuilder::new();
@@ -1230,6 +1339,9 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 }
 
 fn fill_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    if color.a == 0 {
+        return;
+    }
     if let Some(p) = rounded_rect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(color.to_skia());
@@ -1249,6 +1361,9 @@ fn stroke_rounded_rect(
     width: f32,
     color: Color,
 ) {
+    if color.a == 0 {
+        return;
+    }
     if let Some(p) = rounded_rect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(color.to_skia());
@@ -1265,7 +1380,6 @@ fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     fill_rounded_rect(pm, cx - r, cy - r, r * 2.0, r * 2.0, r, color);
 }
 
-/// Signature Material 3 Expressive scalloped "cookie" badge
 #[allow(clippy::too_many_arguments)]
 fn draw_scallop(
     pm: &mut Pixmap,
@@ -1277,7 +1391,10 @@ fn draw_scallop(
     rotation: f32,
     color: Color,
 ) {
-    let steps = 72;
+    if color.a == 0 {
+        return;
+    }
+    let steps = 64;
     let mut pb = PathBuilder::new();
     for i in 0..=steps {
         let theta = (i as f32 / steps as f32) * 2.0 * PI;
@@ -1309,6 +1426,9 @@ fn draw_rotated_round_square(
     angle_rad: f32,
     color: Color,
 ) {
+    if color.a == 0 {
+        return;
+    }
     if let Some(p) = rounded_rect_path(-half, -half, half * 2.0, half * 2.0, corner) {
         let mut paint = Paint::default();
         paint.set_color(color.to_skia());
@@ -1318,8 +1438,10 @@ fn draw_rotated_round_square(
     }
 }
 
-/// 4-point curved sparkle (`✦`)
 fn draw_sparkle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    if color.a == 0 {
+        return;
+    }
     let inner = r * 0.28;
     let mut pb = PathBuilder::new();
     pb.move_to(cx, cy - r);
@@ -1336,7 +1458,6 @@ fn draw_sparkle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     }
 }
 
-/// Material 3 Expressive wavy sinusoidal progress slider
 #[allow(clippy::too_many_arguments)]
 fn draw_wavy_progress(
     pm: &mut Pixmap,
@@ -1346,23 +1467,23 @@ fn draw_wavy_progress(
     progress: f32,
     phase: f32,
     amp: f32,
+    s: f32,
     active_col: Color,
     track_col: Color,
 ) {
     let p = progress.clamp(0.0, 1.0);
     let active_w = w * p;
 
-    // Inactive straight track
-    if active_w < w - 4.0 {
+    if active_w < w - 3.0 * s {
         let mut pb = PathBuilder::new();
-        pb.move_to(x + active_w + 4.0, y);
+        pb.move_to(x + active_w + 3.0 * s, y);
         pb.line_to(x + w, y);
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
             paint.set_color(track_col.to_skia());
             paint.anti_alias = true;
             let stroke = Stroke {
-                width: 4.5,
+                width: (3.6 * s).max(2.0),
                 line_cap: LineCap::Round,
                 ..Default::default()
             };
@@ -1370,13 +1491,12 @@ fn draw_wavy_progress(
         }
     }
 
-    // Active wavy sinusoidal segment
-    if active_w > 3.0 {
+    if active_w > 2.5 * s {
         let mut pb = PathBuilder::new();
-        let segs = (active_w / 3.0).ceil().max(8.0) as usize;
+        let segs = ((active_w / (2.5 * s)).ceil() as usize).clamp(8, 240);
         for i in 0..=segs {
             let lx = (i as f32 / segs as f32) * active_w;
-            let wy = y + (lx * 0.16 - phase).sin() * amp;
+            let wy = y + ((lx / s) * 0.17 - phase).sin() * amp;
             if i == 0 {
                 pb.move_to(x + lx, wy);
             } else {
@@ -1388,7 +1508,7 @@ fn draw_wavy_progress(
             paint.set_color(active_col.to_skia());
             paint.anti_alias = true;
             let stroke = Stroke {
-                width: 4.5,
+                width: (3.6 * s).max(2.0),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Default::default()
@@ -1397,11 +1517,8 @@ fn draw_wavy_progress(
         }
     }
 
-    // Vertical pill thumb
-    fill_rounded_rect(pm, x + active_w - 2.5, y - 9.0, 5.0, 18.0, 2.5, active_col);
+    fill_rounded_rect(pm, x + active_w - 2.0 * s, y - 7.0 * s, 4.0 * s, 14.0 * s, 2.0 * s, active_col);
 }
-
-// --- Clean vector geometric icons (NO colorful emojis!) ---
 
 fn draw_icon_play(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
     let mut pb = PathBuilder::new();
@@ -1418,13 +1535,13 @@ fn draw_icon_play(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
 }
 
 fn draw_icon_pause(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
-    fill_rounded_rect(pm, cx - r * 0.68, cy - r * 0.82, r * 0.45, r * 1.64, 2.0, col);
-    fill_rounded_rect(pm, cx + r * 0.23, cy - r * 0.82, r * 0.45, r * 1.64, 2.0, col);
+    fill_rounded_rect(pm, cx - r * 0.68, cy - r * 0.82, r * 0.45, r * 1.64, r * 0.22, col);
+    fill_rounded_rect(pm, cx + r * 0.23, cy - r * 0.82, r * 0.45, r * 1.64, r * 0.22, col);
 }
 
 fn draw_icon_next(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
     draw_icon_play(pm, cx - r * 0.25, cy, r * 0.72, col);
-    fill_rounded_rect(pm, cx + r * 0.45, cy - r * 0.68, 2.6, r * 1.36, 1.3, col);
+    fill_rounded_rect(pm, cx + r * 0.45, cy - r * 0.68, r * 0.34, r * 1.36, r * 0.17, col);
 }
 
 fn draw_icon_prev(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
@@ -1439,25 +1556,24 @@ fn draw_icon_prev(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
         paint.anti_alias = true;
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    fill_rounded_rect(pm, cx - r * 0.72, cy - r * 0.68, 2.6, r * 1.36, 1.3, col);
+    fill_rounded_rect(pm, cx - r * 0.72, cy - r * 0.68, r * 0.34, r * 1.36, r * 0.17, col);
 }
 
 fn draw_icon_note(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
     fill_circle(pm, cx - r * 0.32, cy + r * 0.45, r * 0.38, col);
-    fill_rounded_rect(pm, cx - r * 0.05, cy - r * 0.72, r * 0.24, r * 1.18, 1.0, col);
-    fill_rounded_rect(pm, cx - r * 0.05, cy - r * 0.72, r * 0.68, r * 0.26, 1.0, col);
+    fill_rounded_rect(pm, cx - r * 0.05, cy - r * 0.72, r * 0.24, r * 1.18, r * 0.12, col);
+    fill_rounded_rect(pm, cx - r * 0.05, cy - r * 0.72, r * 0.68, r * 0.26, r * 0.12, col);
 }
 
 fn draw_icon_wifi(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
     let stroke = Stroke {
-        width: 2.0,
+        width: (r * 0.25).max(1.2),
         line_cap: LineCap::Round,
         ..Default::default()
     };
     let mut paint = Paint::default();
     paint.set_color(col.to_skia());
     paint.anti_alias = true;
-
     for scale in [0.55f32, 0.95f32] {
         let rr = r * scale;
         let mut pb = PathBuilder::new();
@@ -1467,7 +1583,7 @@ fn draw_icon_wifi(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
             pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
         }
     }
-    fill_circle(pm, cx, cy + r * 0.45, 2.0, col);
+    fill_circle(pm, cx, cy + r * 0.45, r * 0.24, col);
 }
 
 fn draw_icon_bt(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
@@ -1483,7 +1599,7 @@ fn draw_icon_bt(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
         paint.set_color(col.to_skia());
         paint.anti_alias = true;
         let stroke = Stroke {
-            width: 1.9,
+            width: (r * 0.24).max(1.2),
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Default::default()
@@ -1508,7 +1624,7 @@ fn draw_icon_speaker(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color, mute
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
     let stroke = Stroke {
-        width: 1.8,
+        width: (r * 0.24).max(1.2),
         line_cap: LineCap::Round,
         ..Default::default()
     };
@@ -1547,7 +1663,7 @@ fn draw_icon_sun(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
         paint.set_color(col.to_skia());
         paint.anti_alias = true;
         let stroke = Stroke {
-            width: 1.8,
+            width: (r * 0.24).max(1.2),
             line_cap: LineCap::Round,
             ..Default::default()
         };
@@ -1573,9 +1689,9 @@ fn draw_icon_bolt(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
 }
 
 fn draw_icon_file(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
-    stroke_rounded_rect(pm, cx - r * 0.65, cy - r * 0.85, r * 1.3, r * 1.7, 3.0, 2.0, col);
-    fill_rounded_rect(pm, cx - r * 0.35, cy - r * 0.25, r * 0.7, 2.0, 1.0, col);
-    fill_rounded_rect(pm, cx - r * 0.35, cy + r * 0.15, r * 0.7, 2.0, 1.0, col);
+    stroke_rounded_rect(pm, cx - r * 0.65, cy - r * 0.85, r * 1.3, r * 1.7, r * 0.25, (r * 0.18).max(1.2), col);
+    fill_rounded_rect(pm, cx - r * 0.35, cy - r * 0.25, r * 0.7, (r * 0.18).max(1.2), 1.0, col);
+    fill_rounded_rect(pm, cx - r * 0.35, cy + r * 0.15, r * 0.7, (r * 0.18).max(1.2), 1.0, col);
 }
 
 fn draw_icon_close(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
@@ -1589,7 +1705,7 @@ fn draw_icon_close(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
         paint.set_color(col.to_skia());
         paint.anti_alias = true;
         let stroke = Stroke {
-            width: 2.0,
+            width: (r * 0.45).max(1.2),
             line_cap: LineCap::Round,
             ..Default::default()
         };

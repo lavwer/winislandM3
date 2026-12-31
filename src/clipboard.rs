@@ -1,10 +1,9 @@
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::Foundation::GlobalFree;
 
 const CF_UNICODETEXT_ID: u32 = 13;
 
@@ -19,7 +18,7 @@ pub fn read_text() -> Option<String> {
         let mut out = None;
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_ID) {
             if !handle.0.is_null() {
-                let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let hglobal = HGLOBAL(handle.0);
                 let ptr = GlobalLock(hglobal) as *const u16;
                 if !ptr.is_null() {
                     let mut len = 0usize;

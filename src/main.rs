@@ -19,48 +19,173 @@ mod win_util;
 
 #[cfg(windows)]
 mod app {
+    use std::io::Write;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, DeleteObject, HBITMAP, HGDIOBJ,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::Shell::{
+        DragAcceptFiles, DragFinish, DragQueryFileW, Shell_NotifyIconW, HDROP, NIF_ICON,
+        NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, IDC_ARROW,
-        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_CREATE, WM_DESTROY,
-        WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetProcessDPIAware, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        GWLP_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO, CreateIconIndirect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+        WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::clipboard;
     use crate::media;
     use crate::perf::PerfGovernor;
     use crate::renderer::Renderer;
-    use crate::state::{Action, AppState, IslandMode, ShelfItem};
+    use crate::state::{
+        Action, AppState, IslandMode, ShelfItem, Tab, CANVAS_H, CANVAS_W, TOP_MARGIN_LOGICAL,
+    };
     use crate::sys_worker::{SysWorkerHandle, WorkerCmd};
     use crate::theme::Tone;
-    use crate::win_util::{open_path_with_shell, play_timer_chime, present_layered_rgba, to_wide_null};
+    use crate::win_util::{
+        open_path_with_shell, play_timer_chime, to_wide_null, LayeredSurface,
+    };
 
     const TIMER_FRAME: usize = 1;
-    const TOP_MARGIN: i32 = 8;
+    const WM_TRAYICON: u32 = WM_APP + 42;
+    const TRAY_ICON_ID: u32 = 1;
 
     const MENU_EXPAND_TOGGLE: usize = 1001;
-    const MENU_THEME_TOGGLE: usize = 1002;
+    const MENU_SHOW_HIDE: usize = 1002;
+    const MENU_THEME_TOGGLE: usize = 1003;
     const MENU_TONE_BASE: usize = 1010;
     const MENU_EXIT: usize = 1099;
+
+    static mut TASKBAR_CREATED_MSG: u32 = 0;
+
+    fn install_panic_hook() {
+        std::panic::set_hook(Box::new(|info| {
+            let temp = std::env::var("TEMP").unwrap_or_else(|_| ".".to_string());
+            let path = PathBuf::from(temp).join("winisland_crash.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "[WinIsland M3 crash] {info}");
+            }
+        }));
+    }
+
+    fn init_dpi_awareness() {
+        unsafe {
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+                let _ = SetProcessDPIAware();
+            }
+        }
+    }
+
+    fn query_dpi_scale(hwnd: HWND) -> f32 {
+        unsafe {
+            let dpi = if !hwnd.0.is_null() {
+                let w = GetDpiForWindow(hwnd);
+                if w > 0 { w } else { GetDpiForSystem() }
+            } else {
+                GetDpiForSystem()
+            };
+            let d = if dpi == 0 { 96 } else { dpi };
+            (d as f32 / 96.0).clamp(0.75, 4.0)
+        }
+    }
+
+    fn canvas_metrics_px(scale: f32) -> (i32, i32, i32, i32) {
+        let cw = (CANVAS_W * scale).round() as i32;
+        let ch = (CANVAS_H * scale).round() as i32;
+        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let dst_x = (screen_w - cw) / 2;
+        let dst_y = (TOP_MARGIN_LOGICAL * scale).round() as i32;
+        (dst_x, dst_y, cw, ch)
+    }
+
+    /// Creates a crisp 16x16 Material 3 Expressive crimson pill icon for the Windows tray.
+    fn create_tray_icon() -> Option<HICON> {
+        unsafe {
+            let w: i32 = 16;
+            let h: i32 = 16;
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = (x as f32 + 0.5) - 8.0;
+                    let fy = (y as f32 + 0.5) - 8.0;
+                    // Scalloped mini badge in Red tone (#E84556) with soft white center dot
+                    let theta = fy.atan2(fx);
+                    let r = fx.hypot(fy);
+                    let outer = 6.2 + 0.75 * (8.0 * theta).cos();
+                    let idx = ((y * w + x) * 4) as usize;
+                    if r <= 2.1 {
+                        bgra[idx] = 0xEE;
+                        bgra[idx + 1] = 0xEC;
+                        bgra[idx + 2] = 0xFF;
+                        bgra[idx + 3] = 0xFF;
+                    } else if r <= outer {
+                        bgra[idx] = 0x56; // B
+                        bgra[idx + 1] = 0x45; // G
+                        bgra[idx + 2] = 0xE8; // R
+                        bgra[idx + 3] = 0xFF; // A
+                    }
+                }
+            }
+            let hcolor: HBITMAP = CreateBitmap(w, h, 1, 32, Some(bgra.as_ptr() as *const _));
+            if hcolor.0.is_null() {
+                return None;
+            }
+            let mask = vec![0u8; ((w * h) / 8) as usize];
+            let hmask: HBITMAP = CreateBitmap(w, h, 1, 1, Some(mask.as_ptr() as *const _));
+            let info = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hmask,
+                hbmColor: hcolor,
+            };
+            let icon = CreateIconIndirect(&info).ok();
+            let _ = DeleteObject(HGDIOBJ(hcolor.0));
+            if !hmask.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(hmask.0));
+            }
+            icon
+        }
+    }
 
     struct AppHost {
         hwnd: HWND,
         state: AppState,
         renderer: Renderer,
+        surface: Option<LayeredSurface>,
         worker: SysWorkerHandle,
         perf: PerfGovernor,
+        tray_icon: Option<HICON>,
+        owns_tray_icon: bool,
+        island_visible: bool,
+        dst_x: i32,
+        dst_y: i32,
+        canvas_w_px: i32,
+        canvas_h_px: i32,
         current_interval_ms: u32,
         last_perf_check: Instant,
         last_clip_check: Instant,
@@ -73,14 +198,34 @@ mod app {
 
     impl AppHost {
         fn new(hwnd: HWND) -> Self {
-            let mut state = AppState::new();
+            let scale = query_dpi_scale(hwnd);
+            let (dst_x, dst_y, cw, ch) = canvas_metrics_px(scale);
+            let surface = LayeredSurface::new(cw, ch);
+            let mut state = AppState::new(scale);
             state.last_tick = Instant::now();
-            Self {
+
+            let (tray_icon, owns_tray_icon) = match create_tray_icon() {
+                Some(h) => (Some(h), true),
+                None => {
+                    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).ok() };
+                    (fallback, false)
+                }
+            };
+
+            let mut host = Self {
                 hwnd,
                 state,
                 renderer: Renderer::new(),
+                surface,
                 worker: SysWorkerHandle::start(),
                 perf: PerfGovernor::default(),
+                tray_icon,
+                owns_tray_icon,
+                island_visible: true,
+                dst_x,
+                dst_y,
+                canvas_w_px: cw,
+                canvas_h_px: ch,
                 current_interval_ms: 16,
                 last_perf_check: Instant::now() - Duration::from_secs(5),
                 last_clip_check: Instant::now() - Duration::from_secs(5),
@@ -89,7 +234,60 @@ mod app {
                 prev_volume: 0.5,
                 prev_muted: false,
                 ignore_vol_toast_until: Instant::now(),
+            };
+            host.add_tray_icon();
+            host
+        }
+
+        fn make_nid(&self) -> NOTIFYICONDATAW {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAYICON,
+                hIcon: self.tray_icon.unwrap_or_default(),
+                ..Default::default()
+            };
+            let tip = to_wide_null("WinIsland M3");
+            let max_len = nid.szTip.len().saturating_sub(1);
+            let n = tip.len().min(max_len);
+            nid.szTip[..n].copy_from_slice(&tip[..n]);
+            nid
+        }
+
+        fn add_tray_icon(&self) {
+            let nid = self.make_nid();
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
             }
+        }
+
+        fn remove_tray_icon(&self) {
+            let nid = self.make_nid();
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+
+        fn apply_dpi(&mut self, scale: f32) {
+            let s = scale.clamp(0.75, 4.0);
+            if (self.state.dpi_scale - s).abs() < 0.01 {
+                return;
+            }
+            self.state.dpi_scale = s;
+            let (dst_x, dst_y, cw, ch) = canvas_metrics_px(s);
+            self.dst_x = dst_x;
+            self.dst_y = dst_y;
+            self.canvas_w_px = cw;
+            self.canvas_h_px = ch;
+            if let Some(surf) = self.surface.as_mut() {
+                surf.ensure_size(cw, ch);
+            } else {
+                self.surface = LayeredSurface::new(cw, ch);
+            }
+            self.state.dirty = true;
+            self.redraw();
         }
 
         fn update_timer_interval(&mut self) {
@@ -107,15 +305,28 @@ mod app {
             let dt = now
                 .duration_since(self.state.last_tick)
                 .as_secs_f32()
-                .clamp(0.001, 0.1);
+                .clamp(0.001, 0.05);
             self.state.last_tick = now;
 
-            // Advance springs & Expressive animation time
-            self.state.anim_time += dt;
-            self.state.wave_phase += dt * 4.5;
-            self.state.w_spring.step(dt, 210.0, 22.0);
-            self.state.h_spring.step(dt, 210.0, 22.0);
-            self.state.r_spring.step(dt, 210.0, 22.0);
+            let mut need_redraw = self.state.dirty;
+
+            // Advance smooth critically damped springs
+            let mw = self.state.w_spring.step(dt, 260.0, 32.0);
+            let mh = self.state.h_spring.step(dt, 260.0, 32.0);
+            let mr = self.state.r_spring.step(dt, 260.0, 32.0);
+            let ma = self.state.content_alpha.step_unit(dt, 280.0, 32.0);
+            let mt = self.state.tab_x_spring.step(dt, 320.0, 34.0);
+            if mw || mh || mr || ma || mt {
+                need_redraw = true;
+            }
+
+            if self.state.is_animating() {
+                self.state.anim_time += dt;
+                self.state.wave_phase += dt * 4.5;
+                if self.state.mode != IslandMode::Collapsed || self.state.media_playing {
+                    need_redraw = true;
+                }
+            }
 
             // Auto-collapse expired toasts
             if let Some(until) = self.state.toast_until {
@@ -123,6 +334,7 @@ mod app {
                     self.state.toast_until = None;
                     if matches!(self.state.mode, IslandMode::ToastPower | IslandMode::ToastVolume) {
                         self.state.set_mode(IslandMode::Collapsed);
+                        need_redraw = true;
                     }
                 }
             }
@@ -130,6 +342,7 @@ mod app {
             // Countdown timer
             if self.state.timer.running {
                 self.state.timer.remaining_secs -= dt;
+                need_redraw = true;
                 if self.state.timer.remaining_secs <= 0.0 {
                     self.state.timer.remaining_secs = 0.0;
                     self.state.timer.running = false;
@@ -137,25 +350,29 @@ mod app {
                     play_timer_chime();
                     if self.state.mode == IslandMode::Collapsed {
                         self.state.set_mode(IslandMode::Expanded);
-                        self.state.tab = crate::state::Tab::Timer;
+                        self.state.set_tab(Tab::Timer);
+                        self.ensure_visible();
                     }
                 }
             } else if self.state.timer.finished_flash > 0.0 {
                 self.state.timer.finished_flash = (self.state.timer.finished_flash - dt).max(0.0);
+                need_redraw = true;
             }
 
             // Stopwatch
             if self.state.stopwatch.running {
                 self.state.stopwatch.elapsed_secs += dt;
+                need_redraw = true;
             }
 
-            // Fake gentle wave progression when playing media
+            // Gentle media wave progression
             if self.state.media_playing {
                 self.state.media_progress = (self.state.media_progress + dt * 0.008) % 1.0;
             }
 
-            // Drain latest telemetry snapshot from background worker
+            // Drain latest telemetry from background worker
             if let Some(snap) = self.worker.drain_latest() {
+                let prev_cpu = self.state.metrics.cpu_pct;
                 let m = &mut self.state.metrics;
                 m.cpu_pct = snap.cpu_pct;
                 m.gpu_pct = snap.gpu_pct;
@@ -173,12 +390,18 @@ mod app {
                 m.net_hist.push(total_net);
                 m.bat_hist.push(snap.battery_pct as f32);
 
+                if (prev_cpu - snap.cpu_pct).abs() >= 1.0 || self.state.mode == IslandMode::Expanded {
+                    need_redraw = true;
+                }
+
                 if let (Some(t), Some(a)) = (snap.media_title, snap.media_artist) {
+                    if t != self.state.media_title {
+                        need_redraw = true;
+                    }
                     self.state.media_title = t;
                     self.state.media_artist = a;
                 }
 
-                // Event detection: AC charger plugged/unplugged & external volume change
                 if !self.first_telemetry_seen {
                     self.first_telemetry_seen = true;
                     self.prev_charging = snap.battery_charging;
@@ -190,6 +413,8 @@ mod app {
                     if snap.battery_charging != self.prev_charging {
                         self.prev_charging = snap.battery_charging;
                         self.state.show_power_toast(snap.battery_charging);
+                        self.ensure_visible();
+                        need_redraw = true;
                     }
                     let vol_changed = (snap.volume - self.prev_volume).abs() > 0.015;
                     let mute_changed = snap.muted != self.prev_muted;
@@ -200,7 +425,9 @@ mod app {
                         self.prev_muted = snap.muted;
                         if now >= self.ignore_vol_toast_until {
                             self.state.show_volume_toast();
+                            self.ensure_visible();
                         }
+                        need_redraw = true;
                     }
                 }
             }
@@ -216,33 +443,81 @@ mod app {
                         if self.state.clipboard_history.len() > 10 {
                             self.state.clipboard_history.pop_back();
                         }
+                        if self.state.mode == IslandMode::Expanded && self.state.tab == Tab::Shelf {
+                            need_redraw = true;
+                        }
                     }
                 }
             }
 
-            // Adaptive FPS check (~1.2s): fullscreen game / high CPU -> 15 FPS
+            // Adaptive FPS governor (~1.2s): fullscreen game / CPU >= 75% -> 15 FPS
             if self.last_perf_check.elapsed() >= Duration::from_millis(1200) {
                 self.last_perf_check = now;
                 let (fps, reason) = self.perf.evaluate(self.hwnd, self.state.metrics.cpu_pct);
-                self.state.target_fps = fps;
-                self.state.low_fps_reason = reason;
+                if fps != self.state.target_fps || reason != self.state.low_fps_reason {
+                    self.state.target_fps = fps;
+                    self.state.low_fps_reason = reason;
+                    need_redraw = true;
+                }
             }
 
-            self.redraw();
+            // Only invoke UpdateLayeredWindow when something actually changed!
+            if need_redraw && self.island_visible {
+                self.redraw();
+            }
             self.update_timer_interval();
         }
 
         fn redraw(&mut self) {
-            let (pixmap, cw, ch) = self.renderer.render(&mut self.state);
-            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-            let dst_x = (screen_w - cw) / 2;
-            let dst_y = TOP_MARGIN;
-            present_layered_rgba(self.hwnd, dst_x, dst_y, cw, ch, pixmap.data());
+            if self.canvas_w_px <= 0 || self.canvas_h_px <= 0 {
+                return;
+            }
+            self.state.dirty = false;
+            if let Some(data) = self
+                .renderer
+                .render(&mut self.state, self.canvas_w_px as u32, self.canvas_h_px as u32)
+            {
+                if let Some(surf) = self.surface.as_mut() {
+                    surf.present(self.hwnd, self.dst_x, self.dst_y, data);
+                }
+            }
         }
 
-        fn handle_left_down(&mut self, x: f32, y: f32) {
+        fn ensure_visible(&mut self) {
+            self.island_visible = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.dst_x,
+                    self.dst_y,
+                    self.canvas_w_px,
+                    self.canvas_h_px,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.state.dirty = true;
+        }
+
+        fn toggle_visible(&mut self) {
+            if self.island_visible {
+                self.island_visible = false;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            } else {
+                self.ensure_visible();
+                self.redraw();
+            }
+        }
+
+        fn handle_left_down(&mut self, px_x: f32, px_y: f32) {
+            let s = self.state.dpi_scale.max(0.5);
+            let x = px_x / s;
+            let y = px_y / s;
+
             let mut matched = None;
-            // Iterate in reverse so top-most overlay (e.g., Tone menu) wins
             for hz in self.state.hit_zones.iter().rev() {
                 if hz.rect.contains(x, y) {
                     matched = Some(hz.action);
@@ -268,8 +543,7 @@ mod app {
                     }
                 }
                 Action::SelectTab(tab) => {
-                    self.state.tab = tab;
-                    self.state.tone_menu_open = false;
+                    self.state.set_tab(tab);
                 }
                 Action::ToggleToneMenu => {
                     self.state.tone_menu_open = !self.state.tone_menu_open;
@@ -309,11 +583,11 @@ mod app {
                 }
                 Action::SliderVolume => {
                     self.state.dragging_slider = Some(Action::SliderVolume);
-                    self.update_slider(Action::SliderVolume, x);
+                    self.update_slider(Action::SliderVolume, px_x);
                 }
                 Action::SliderBrightness => {
                     self.state.dragging_slider = Some(Action::SliderBrightness);
-                    self.update_slider(Action::SliderBrightness, x);
+                    self.update_slider(Action::SliderBrightness, px_x);
                 }
                 Action::OpenShelfItem(idx) => {
                     if let Some(item) = self.state.shelf.get(idx) {
@@ -372,7 +646,9 @@ mod app {
             self.update_timer_interval();
         }
 
-        fn update_slider(&mut self, which: Action, x: f32) {
+        fn update_slider(&mut self, which: Action, px_x: f32) {
+            let s = self.state.dpi_scale.max(0.5);
+            let x = px_x / s;
             let rect_opt = match which {
                 Action::SliderVolume => self.state.vol_slider_rect.as_ref(),
                 Action::SliderBrightness => self.state.bri_slider_rect.as_ref(),
@@ -381,7 +657,10 @@ mod app {
             let Some(rect) = rect_opt else {
                 return;
             };
-            let v = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+            if rect.w <= 1.0 {
+                return;
+            }
+            let v = ((x - rect.x) / rect.w).clamp(0.0, 1.0);
             match which {
                 Action::SliderVolume => {
                     self.state.volume = v;
@@ -403,9 +682,9 @@ mod app {
         fn handle_drop_files(&mut self, hdrop: HDROP) {
             unsafe {
                 let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                for i in 0..count {
+                for i in 0..count.min(64) {
                     let len = DragQueryFileW(hdrop, i, None);
-                    if len == 0 {
+                    if len == 0 || len > 1024 {
                         continue;
                     }
                     let mut buf = vec![0u16; (len as usize) + 1];
@@ -427,13 +706,14 @@ mod app {
                 }
                 DragFinish(hdrop);
             }
+            self.ensure_visible();
             self.state.set_mode(IslandMode::Expanded);
-            self.state.tab = crate::state::Tab::Shelf;
+            self.state.set_tab(Tab::Shelf);
             self.redraw();
             self.update_timer_interval();
         }
 
-        fn show_context_menu(&mut self) {
+        fn show_context_menu(&mut self, is_tray: bool) {
             unsafe {
                 let Ok(menu) = CreatePopupMenu() else {
                     return;
@@ -441,25 +721,34 @@ mod app {
                 let expand_lbl = to_wide_null(if self.state.mode == IslandMode::Expanded {
                     "Свернуть остров"
                 } else {
-                    "Развернуть остров"
+                    "Раскрыть остров"
                 });
-                let theme_lbl = to_wide_null(if self.state.dark {
-                    "Тема: Светлая"
+                let vis_lbl = to_wide_null(if self.island_visible {
+                    "Скрыть остров"
                 } else {
-                    "Тема: Тёмная"
+                    "Показать остров"
                 });
                 let _ = AppendMenuW(menu, MF_STRING, MENU_EXPAND_TOGGLE, PCWSTR(expand_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, MENU_THEME_TOGGLE, PCWSTR(theme_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW_HIDE, PCWSTR(vis_lbl.as_ptr()));
 
-                for (i, tone) in Tone::ALL.iter().enumerate() {
-                    let prefix = if self.state.tone == *tone { "● " } else { "   " };
-                    let lbl = to_wide_null(&format!("{prefix}{}", tone.name_ru()));
-                    let _ = AppendMenuW(menu, MF_STRING, MENU_TONE_BASE + i, PCWSTR(lbl.as_ptr()));
+                if !is_tray {
+                    let theme_lbl = to_wide_null(if self.state.dark {
+                        "Тема: Светлая"
+                    } else {
+                        "Тема: Тёмная"
+                    });
+                    let _ = AppendMenuW(menu, MF_STRING, MENU_THEME_TOGGLE, PCWSTR(theme_lbl.as_ptr()));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+                    for (i, tone) in Tone::ALL.iter().enumerate() {
+                        let prefix = if self.state.tone == *tone { "● " } else { "   " };
+                        let lbl = to_wide_null(&format!("{prefix}{}", tone.name_ru()));
+                        let _ = AppendMenuW(menu, MF_STRING, MENU_TONE_BASE + i, PCWSTR(lbl.as_ptr()));
+                    }
                 }
 
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let exit_lbl = to_wide_null("Выход из WinIsland M3");
+                let exit_lbl = to_wide_null("Выход");
                 let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit_lbl.as_ptr()));
 
                 let mut pt = POINT::default();
@@ -478,6 +767,7 @@ mod app {
 
                 let id = cmd.0 as usize;
                 if id == MENU_EXPAND_TOGGLE {
+                    self.ensure_visible();
                     if self.state.mode == IslandMode::Expanded {
                         self.state.set_mode(IslandMode::Collapsed);
                     } else {
@@ -485,6 +775,8 @@ mod app {
                     }
                     self.redraw();
                     self.update_timer_interval();
+                } else if id == MENU_SHOW_HIDE {
+                    self.toggle_visible();
                 } else if id == MENU_THEME_TOGGLE {
                     self.state.dark = !self.state.dark;
                     self.redraw();
@@ -493,6 +785,19 @@ mod app {
                     self.redraw();
                 } else if id == MENU_EXIT {
                     let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    impl Drop for AppHost {
+        fn drop(&mut self) {
+            self.remove_tray_icon();
+            if self.owns_tray_icon {
+                if let Some(icon) = self.tray_icon.take() {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
                 }
             }
         }
@@ -512,92 +817,154 @@ mod app {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppHost;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppHost;
 
-        match msg {
-            WM_CREATE => {
-                let mut host = Box::new(AppHost::new(hwnd));
-                host.redraw();
-                let _ = SetTimer(hwnd, TIMER_FRAME, 16, None);
-                DragAcceptFiles(hwnd, true);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host) as isize);
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                if !ptr.is_null() && wparam.0 == TIMER_FRAME {
-                    (*ptr).tick();
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
+            if TASKBAR_CREATED_MSG != 0 && msg == TASKBAR_CREATED_MSG {
                 if !ptr.is_null() {
-                    (*ptr).handle_left_down(loword_i16(lparam.0), hiword_i16(lparam.0));
+                    (*ptr).add_tray_icon();
                 }
-                LRESULT(0)
+                return LRESULT(0);
             }
-            WM_MOUSEMOVE => {
-                if !ptr.is_null() {
-                    if let Some(slider) = (*ptr).state.dragging_slider {
-                        (*ptr).update_slider(slider, loword_i16(lparam.0));
-                        (*ptr).redraw();
+
+            match msg {
+                WM_CREATE => {
+                    let mut host = Box::new(AppHost::new(hwnd));
+                    host.redraw();
+                    let _ = SetTimer(hwnd, TIMER_FRAME, 16, None);
+                    DragAcceptFiles(hwnd, true);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host) as isize);
+                    LRESULT(0)
+                }
+                WM_NCHITTEST => {
+                    if !ptr.is_null() {
+                        let s = (*ptr).state.dpi_scale.max(0.5);
+                        let sx = loword_i16(lparam.0);
+                        let sy = hiword_i16(lparam.0);
+                        let lx = (sx - (*ptr).dst_x as f32) / s;
+                        let ly = (sy - (*ptr).dst_y as f32) / s;
+                        if (*ptr).state.current_pill_rect.contains(lx, ly) {
+                            return LRESULT(HTCLIENT as isize);
+                        }
+                        return LRESULT(HTTRANSPARENT as isize);
                     }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if !ptr.is_null() {
-                    (*ptr).state.dragging_slider = None;
+                WM_DPICHANGED => {
+                    if !ptr.is_null() {
+                        let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                        if new_dpi > 0 {
+                            (*ptr).apply_dpi(new_dpi as f32 / 96.0);
+                        }
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_RBUTTONUP => {
-                if !ptr.is_null() {
-                    (*ptr).show_context_menu();
+                WM_TRAYICON => {
+                    if !ptr.is_null() {
+                        let event = (lparam.0 & 0xFFFF) as u32;
+                        if event == WM_LBUTTONUP {
+                            (*ptr).ensure_visible();
+                            if (*ptr).state.mode == IslandMode::Expanded {
+                                (*ptr).state.set_mode(IslandMode::Collapsed);
+                            } else {
+                                (*ptr).state.set_mode(IslandMode::Expanded);
+                            }
+                            (*ptr).redraw();
+                            (*ptr).update_timer_interval();
+                        } else if event == WM_RBUTTONUP {
+                            (*ptr).show_context_menu(true);
+                        }
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_DROPFILES => {
-                if !ptr.is_null() {
-                    (*ptr).handle_drop_files(HDROP(wparam.0 as *mut std::ffi::c_void));
+                WM_TIMER => {
+                    if !ptr.is_null() && wparam.0 == TIMER_FRAME {
+                        (*ptr).tick();
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                if !ptr.is_null() && wparam.0 as u16 == VK_ESCAPE.0 {
-                    (*ptr).state.set_mode(IslandMode::Collapsed);
-                    (*ptr).redraw();
-                    (*ptr).update_timer_interval();
+                WM_LBUTTONDOWN => {
+                    if !ptr.is_null() {
+                        (*ptr).handle_left_down(loword_i16(lparam.0), hiword_i16(lparam.0));
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_ACTIVATE => {
-                if !ptr.is_null()
-                    && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
-                    && (*ptr).state.mode == IslandMode::Expanded
-                    && !(*ptr).state.tone_menu_open
-                {
-                    (*ptr).state.set_mode(IslandMode::Collapsed);
-                    (*ptr).redraw();
-                    (*ptr).update_timer_interval();
+                WM_MOUSEMOVE => {
+                    if !ptr.is_null() {
+                        if let Some(slider) = (*ptr).state.dragging_slider {
+                            (*ptr).update_slider(slider, loword_i16(lparam.0));
+                            (*ptr).redraw();
+                        }
+                    }
+                    LRESULT(0)
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_DESTROY => {
-                let _ = KillTimer(hwnd, TIMER_FRAME);
-                if !ptr.is_null() {
-                    let host = Box::from_raw(ptr);
-                    host.worker.send(WorkerCmd::Shutdown);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                WM_LBUTTONUP => {
+                    if !ptr.is_null() {
+                        (*ptr).state.dragging_slider = None;
+                    }
+                    LRESULT(0)
                 }
-                PostQuitMessage(0);
-                LRESULT(0)
+                WM_RBUTTONUP => {
+                    if !ptr.is_null() {
+                        (*ptr).show_context_menu(false);
+                    }
+                    LRESULT(0)
+                }
+                WM_DROPFILES => {
+                    if !ptr.is_null() {
+                        (*ptr).handle_drop_files(HDROP(wparam.0 as *mut std::ffi::c_void));
+                    }
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    if !ptr.is_null() && wparam.0 as u16 == VK_ESCAPE.0 {
+                        (*ptr).state.set_mode(IslandMode::Collapsed);
+                        (*ptr).redraw();
+                        (*ptr).update_timer_interval();
+                    }
+                    LRESULT(0)
+                }
+                WM_ACTIVATE => {
+                    if !ptr.is_null()
+                        && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
+                        && (*ptr).state.mode == IslandMode::Expanded
+                        && !(*ptr).state.tone_menu_open
+                    {
+                        (*ptr).state.set_mode(IslandMode::Collapsed);
+                        (*ptr).redraw();
+                        (*ptr).update_timer_interval();
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_DESTROY => {
+                    let _ = KillTimer(hwnd, TIMER_FRAME);
+                    if !ptr.is_null() {
+                        let host = Box::from_raw(ptr);
+                        host.worker.send(WorkerCmd::Shutdown);
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        drop(host);
+                    }
+                    PostQuitMessage(0);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }));
+
+        match res {
+            Ok(lr) => lr,
+            Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
     pub fn run() {
+        install_panic_hook();
+        init_dpi_awareness();
+
         unsafe {
+            let tb_name = to_wide_null("TaskbarCreated");
+            TASKBAR_CREATED_MSG = RegisterWindowMessageW(PCWSTR(tb_name.as_ptr()));
+
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = to_wide_null("WinIslandM3Class");
             let window_title = to_wide_null("WinIsland M3");
@@ -612,16 +979,18 @@ mod app {
             };
             let _ = RegisterClassExW(&wc);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let init_scale = query_dpi_scale(HWND::default());
+            let (dst_x, dst_y, cw, ch) = canvas_metrics_px(init_scale);
+
             let hwnd_res = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(window_title.as_ptr()),
                 WS_POPUP,
-                (screen_w - 240) / 2,
-                TOP_MARGIN,
-                240,
-                56,
+                dst_x,
+                dst_y,
+                cw,
+                ch,
                 None,
                 None,
                 hinst,
