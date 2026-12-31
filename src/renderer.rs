@@ -7,7 +7,8 @@ use tiny_skia::{
 };
 
 use crate::state::{
-    Action, AppState, HitZone, IslandMode, RectF, Tab, CANVAS_W, TAB_H, TAB_W,
+    Action, AppState, HitZone, IslandMode, RectF, Tab, CANVAS_W, COLLAPSED_H, EXPANDED_H, TAB_H,
+    TAB_W,
 };
 use crate::theme::{Color, Palette, Tone};
 
@@ -155,22 +156,22 @@ impl Renderer {
             }
         }
 
+        let t = ((ih - COLLAPSED_H) / (EXPANDED_H - COLLAPSED_H)).clamp(0.0, 1.0);
+        let collapsed_alpha = (1.0 - t * 2.4).clamp(0.0, 1.0);
+        let expanded_alpha = ((t - 0.42) * 1.9).clamp(0.0, 1.0);
+
         match state.mode {
-            IslandMode::Collapsed => {
-                self.draw_collapsed(&mut pm, ox, oy, iw, ih, s, state, &pal);
-            }
-            IslandMode::ToastPower => {
+            IslandMode::ToastPower if ih < 64.0 => {
                 self.draw_toast_power(&mut pm, ox, oy, iw, ih, s, state, &pal);
             }
-            IslandMode::ToastVolume => {
+            IslandMode::ToastVolume if ih < 64.0 => {
                 self.draw_toast_volume(&mut pm, ox, oy, iw, ih, s, state, &pal);
             }
-            IslandMode::Expanded => {
-                let alpha = state.content_alpha.value.clamp(0.0, 1.0);
-                if iw > 390.0 && ih > 150.0 && alpha > 0.15 {
-                    self.draw_expanded(&mut pm, ox, oy, iw, ih, s, alpha, state, &pal);
-                } else {
-                    self.draw_collapsed(&mut pm, ox, oy, iw, ih, s, state, &pal);
+            _ => {
+                if expanded_alpha > 0.01 {
+                    self.draw_expanded(&mut pm, ox, oy, iw, ih, s, expanded_alpha, state, &pal);
+                } else if collapsed_alpha > 0.01 {
+                    self.draw_collapsed(&mut pm, ox, oy, iw, ih, s, collapsed_alpha, state, &pal);
                 }
             }
         }
@@ -255,9 +256,11 @@ impl Renderer {
         iw: f32,
         ih: f32,
         s: f32,
+        alpha: f32,
         state: &mut AppState,
         pal: &Palette,
     ) {
+        let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
         let cy = oy + ih * 0.5;
         draw_scallop(
             pm,
@@ -266,21 +269,23 @@ impl Renderer {
             8.5 * s,
             0.18,
             8,
-            if state.media_playing { state.anim_time * 0.9 } else { 0.0 },
-            pal.primary,
+            state.anim_time * 0.55,
+            a(pal.primary),
         );
         if state.media_playing {
-            draw_icon_note(pm, (ox + 16.0) * s, cy * s, 3.2 * s, pal.on_primary);
+            draw_icon_note(pm, (ox + 16.0) * s, cy * s, 3.2 * s, a(pal.on_primary));
         } else {
-            fill_circle(pm, (ox + 16.0) * s, cy * s, 2.3 * s, pal.on_primary);
+            fill_circle(pm, (ox + 16.0) * s, cy * s, 2.3 * s, a(pal.on_primary));
         }
 
         let label = if state.timer.running {
-            format!("Таймер {}", fmt_mmss(state.timer.remaining_secs))
+            fmt_mmss(state.timer.remaining_secs)
+        } else if state.stopwatch.running {
+            fmt_stopwatch(state.stopwatch.elapsed_secs)
         } else if state.media_playing && !state.media_title.starts_with("Нет ") {
-            truncate_chars(&state.media_title, 17)
+            truncate_chars(&state.media_title, 18)
         } else {
-            format!("M3 · CPU {:.0}%", state.metrics.cpu_pct)
+            format!("CPU {:.0}%", state.metrics.cpu_pct)
         };
         self.draw_text(
             pm,
@@ -289,7 +294,7 @@ impl Renderer {
             (cy - 5.8) * s,
             11.0 * s,
             true,
-            pal.text,
+            a(pal.text),
             (iw - 78.0) * s,
         );
 
@@ -307,7 +312,7 @@ impl Renderer {
             (badge_w * s).round(),
             (badge_h * s).round(),
             badge_h * 0.5 * s,
-            pal.surface_alt,
+            a(pal.surface_alt),
         );
         self.draw_text_centered(
             pm,
@@ -316,7 +321,7 @@ impl Renderer {
             (cy - 4.8) * s,
             9.2 * s,
             true,
-            pal.primary_soft,
+            a(pal.primary_soft),
         );
 
         state.hit_zones.push(HitZone {
@@ -732,7 +737,7 @@ impl Renderer {
             (w - 114.0) * s,
             state.media_progress,
             if state.media_playing { state.wave_phase } else { 0.0 },
-            (if state.media_playing { 3.4 } else { 1.1 }) * s,
+            (if state.media_playing { 3.4 } else { 0.0 }) * s,
             s,
             a(pal.primary),
             a(pal.track),
@@ -978,8 +983,8 @@ impl Renderer {
     ) {
         let a = |c: Color| c.with_alpha((c.a as f32 * alpha).round().clamp(0.0, 255.0) as u8);
         fill_rounded_rect(pm, (x * s).round(), (y * s).round(), (w * s).round(), (h * s).round(), 16.0 * s, a(pal.surface));
-        self.draw_text(pm, title, (x + 12.0) * s, (y + 6.0) * s, 9.8 * s, true, a(pal.text_muted), 65.0 * s);
-        self.draw_text(pm, value, (x + 68.0) * s, (y + 6.0) * s, 10.2 * s, true, a(pal.text), (w - 78.0) * s);
+        self.draw_text(pm, title, (x + 12.0) * s, (y + 6.0) * s, 9.8 * s, true, a(pal.text_muted), 72.0 * s);
+        self.draw_text_right(pm, value, (x + w - 12.0) * s, (y + 6.0) * s, 9.8 * s, true, a(pal.text));
 
         let gx = x + 10.0;
         let gy = y + 26.0;
@@ -1339,6 +1344,35 @@ impl Renderer {
             pm,
             text,
             (cx - total_w * 0.5).round(),
+            y.round(),
+            size,
+            bold,
+            color,
+            total_w + 16.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_right(
+        &mut self,
+        pm: &mut Pixmap,
+        text: &str,
+        right_x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+    ) {
+        let mut total_w = 0.0f32;
+        for ch in text.chars() {
+            if let Some((metrics, _)) = self.rasterize_cached(ch, size, bold) {
+                total_w += metrics.advance_width;
+            }
+        }
+        self.draw_text(
+            pm,
+            text,
+            (right_x - total_w).round(),
             y.round(),
             size,
             bold,

@@ -1,6 +1,6 @@
 [package]
 name = "winisland-m3"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 description = "Material 3 Expressive Dynamic Island for Windows 10 written in pure Rust (HiDPI, tray icon, zero-flicker)"
 license = "MIT"

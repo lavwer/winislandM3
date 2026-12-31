@@ -168,6 +168,7 @@ impl RingHistory {
 #[derive(Debug, Clone)]
 pub struct SystemMetrics {
     pub cpu_pct: f32,
+    pub cpu_smooth: f32,
     pub gpu_pct: f32,
     pub net_rx_kbps: f32,
     pub net_tx_kbps: f32,
@@ -185,6 +186,7 @@ impl Default for SystemMetrics {
     fn default() -> Self {
         Self {
             cpu_pct: 0.0,
+            cpu_smooth: 0.0,
             gpu_pct: 0.0,
             net_rx_kbps: 0.0,
             net_tx_kbps: 0.0,
@@ -294,6 +296,7 @@ pub struct AppState {
     pub tab: Tab,
     pub tone: Tone,
     pub dark: bool,
+    pub autostart: bool,
     pub tone_menu_open: bool,
 
     // DPI scale (dpi / 96.0)
@@ -361,6 +364,7 @@ impl AppState {
             tab: Tab::Player,
             tone: Tone::Red,
             dark: true,
+            autostart: false,
             tone_menu_open: false,
 
             dpi_scale: dpi_scale.clamp(0.75, 4.0),

@@ -9,6 +9,8 @@ mod perf;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod sys_worker;
@@ -46,7 +48,7 @@ mod app {
         RegisterWindowMessageW, SetForegroundWindow, SetProcessDPIAware, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
         GWLP_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO, CreateIconIndirect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
         WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
@@ -57,6 +59,7 @@ mod app {
     use crate::media;
     use crate::perf::PerfGovernor;
     use crate::renderer::Renderer;
+    use crate::settings::{self, Settings};
     use crate::state::{
         Action, AppState, IslandMode, ShelfItem, Tab, CANVAS_H, CANVAS_W, TOP_MARGIN_LOGICAL,
     };
@@ -73,6 +76,8 @@ mod app {
     const MENU_EXPAND_TOGGLE: usize = 1001;
     const MENU_SHOW_HIDE: usize = 1002;
     const MENU_THEME_TOGGLE: usize = 1003;
+    const MENU_AUTOSTART: usize = 1004;
+    const MENU_RESET_POS: usize = 1005;
     const MENU_TONE_BASE: usize = 1010;
     const MENU_EXIT: usize = 1099;
 
@@ -175,6 +180,7 @@ mod app {
     struct AppHost {
         hwnd: HWND,
         state: AppState,
+        settings: Settings,
         renderer: Renderer,
         surface: Option<LayeredSurface>,
         worker: SysWorkerHandle,
@@ -202,7 +208,11 @@ mod app {
             let scale = query_dpi_scale(hwnd);
             let (dst_x, dst_y, cw, ch) = canvas_metrics_px(scale);
             let surface = LayeredSurface::new(cw, ch);
+            let settings = Settings::load();
             let mut state = AppState::new(scale);
+            state.tone = settings.tone_enum();
+            state.dark = settings.dark_mode;
+            state.autostart = settings.autostart;
             state.last_tick = Instant::now();
 
             let (tray_icon, owns_tray_icon) = match create_tray_icon() {
@@ -216,6 +226,7 @@ mod app {
             let mut host = Self {
                 hwnd,
                 state,
+                settings,
                 renderer: Renderer::new(),
                 surface,
                 worker: SysWorkerHandle::start(),
@@ -376,7 +387,12 @@ mod app {
             if let Some(snap) = self.worker.drain_latest() {
                 let prev_cpu = self.state.metrics.cpu_pct;
                 let m = &mut self.state.metrics;
-                m.cpu_pct = snap.cpu_pct;
+                m.cpu_smooth = if !self.first_telemetry_seen {
+                    snap.cpu_pct
+                } else {
+                    m.cpu_smooth * 0.65 + snap.cpu_pct * 0.35
+                };
+                m.cpu_pct = m.cpu_smooth.round();
                 m.gpu_pct = snap.gpu_pct;
                 m.net_rx_kbps = snap.net_rx_kbps;
                 m.net_tx_kbps = snap.net_tx_kbps;
@@ -387,7 +403,7 @@ mod app {
                 m.battery_pct = snap.battery_pct;
                 m.battery_charging = snap.battery_charging;
                 m.has_battery = snap.has_battery;
-                m.cpu_hist.push(snap.cpu_pct);
+                m.cpu_hist.push(m.cpu_pct);
                 m.gpu_hist.push(snap.gpu_pct);
                 m.net_hist.push(total_net);
                 m.bat_hist.push(snap.battery_pct as f32);
@@ -510,7 +526,7 @@ mod app {
                     self.dst_y,
                     self.canvas_w_px,
                     self.canvas_h_px,
-                    SWP_NOACTIVATE,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
             self.state.dirty = true;
@@ -567,9 +583,13 @@ mod app {
                 Action::SetTone(tone) => {
                     self.state.tone = tone;
                     self.state.tone_menu_open = false;
+                    self.settings.set_tone(tone);
+                    self.settings.save();
                 }
                 Action::SetDark(dark) => {
                     self.state.dark = dark;
+                    self.settings.dark_mode = dark;
+                    self.settings.save();
                 }
                 Action::MediaPrev => {
                     media::prev_track();
@@ -764,6 +784,15 @@ mod app {
                 }
 
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let auto_lbl = to_wide_null(if self.settings.autostart {
+                    "✓ Автозапуск с Windows"
+                } else {
+                    "   Автозапуск с Windows"
+                });
+                let _ = AppendMenuW(menu, MF_STRING, MENU_AUTOSTART, PCWSTR(auto_lbl.as_ptr()));
+                let reset_lbl = to_wide_null("Сбросить позицию");
+                let _ = AppendMenuW(menu, MF_STRING, MENU_RESET_POS, PCWSTR(reset_lbl.as_ptr()));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let exit_lbl = to_wide_null("Выход");
                 let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit_lbl.as_ptr()));
 
@@ -795,9 +824,27 @@ mod app {
                     self.toggle_visible();
                 } else if id == MENU_THEME_TOGGLE {
                     self.state.dark = !self.state.dark;
+                    self.settings.dark_mode = self.state.dark;
+                    self.settings.save();
+                    self.redraw();
+                } else if id == MENU_AUTOSTART {
+                    self.settings.autostart = !self.settings.autostart;
+                    self.state.autostart = self.settings.autostart;
+                    self.settings.save();
+                    settings::apply_autostart(self.settings.autostart);
+                } else if id == MENU_RESET_POS {
+                    let (dx, dy, cw, ch) = canvas_metrics_px(self.state.dpi_scale);
+                    self.dst_x = dx;
+                    self.dst_y = dy;
+                    self.canvas_w_px = cw;
+                    self.canvas_h_px = ch;
+                    self.ensure_visible();
                     self.redraw();
                 } else if id >= MENU_TONE_BASE && id < MENU_TONE_BASE + Tone::ALL.len() {
-                    self.state.tone = Tone::ALL[id - MENU_TONE_BASE];
+                    let t = Tone::ALL[id - MENU_TONE_BASE];
+                    self.state.tone = t;
+                    self.settings.set_tone(t);
+                    self.settings.save();
                     self.redraw();
                 } else if id == MENU_EXIT {
                     let _ = DestroyWindow(self.hwnd);
@@ -879,6 +926,11 @@ mod app {
                     if !ptr.is_null() {
                         let event = (lparam.0 & 0xFFFF) as u32;
                         if event == WM_LBUTTONUP {
+                            let (dx, dy, cw, ch) = canvas_metrics_px((*ptr).state.dpi_scale);
+                            (*ptr).dst_x = dx;
+                            (*ptr).dst_y = dy;
+                            (*ptr).canvas_w_px = cw;
+                            (*ptr).canvas_h_px = ch;
                             (*ptr).ensure_visible();
                             if (*ptr).state.mode == IslandMode::Expanded {
                                 (*ptr).state.set_mode(IslandMode::Collapsed);
